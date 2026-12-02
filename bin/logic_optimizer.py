@@ -4565,10 +4565,19 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 						for i in range(len(node_indices_in_group) - 1):
 							start = node_indices_in_group[i]
 							end = node_indices_in_group[i+1]
-							for j in range(start + 1, end):
-								if node['val'][j]['type'] == 'comment':
-									nodes_to_skip_ids.add(id(node['val'][j]))
-									skipped_comments_by_index[end].append(node['val'][j]['val'])
+							# Only the run of comments directly in front of the member belongs to it.
+							# A comment further back sits behind another statement, and that
+							# statement's own group claims it - with two interleaved groups
+							# ('root = {..}' and 'owner = {..}' arms of one OR) both used to take it
+							# and printed it twice ('00_rules.txt', branch offices in subsidiaries).
+							claimed = []
+							j = end - 1
+							while j > start and node['val'][j]['type'] == 'comment':
+								claimed.append(node['val'][j]['val'])
+								nodes_to_skip_ids.add(id(node['val'][j]))
+								j -= 1
+							for c_val in reversed(claimed):
+								skipped_comments_by_index[end].append(c_val)
 
 						first_child_id_in_group = id(group[0])
 
@@ -4578,7 +4587,16 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 							# Add preceding comments as comment nodes inside the new block
 							# ONLY for the first node, as subsequent nodes' comments are caught by skipped_comments_by_index
 							if idx == 0 and g_child.get('_cm_preceding'):
+								# Those very lines are also comment nodes in front of the member (the
+								# parser keeps both copies) and 'leading_comment_nodes' re-emits them
+								# at the top of the merged block, so only texts that are not there yet
+								# are added - adding both printed the comment twice ('00_rules.txt':
+								# '# Not valid if you aren\'t a subject.', above a corporate overlord
+								# check).
+								covered = {' '.join(str(c.get('val', '')).split()) for c in leading_comment_nodes}
 								for c_text in g_child.get('_cm_preceding'):
+									if ' '.join(str(c_text).split()) in covered:
+										continue
 									merged_or_children_inner.append({'type': 'comment', 'val': c_text})
 
 							# Add skipped separate comment nodes (unless it's the first node, whose comments stay outside or handled by _cm_preceding)
@@ -5180,12 +5198,21 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 				if len(children_nodes) == 1:
 					child = children_nodes[0]
 					if child.get('key') in ('is_same_empire', 'is_same_value'):
+						# The block becomes a leaf, so a comment written on its braces has no brace
+						# left to sit on ('owner = { is_same_value = root } # owner is me' lost it) -
+						# every comment of the pair moves onto the leaf line.
+						carried = ''.join(part for part in (
+							child.get('_cm_inline', ''),
+							child.get('_cm_open', ''),
+							child.get('_cm_close', ''),
+							node.pop('_cm_open', '') or '',
+							node.pop('_cm_close', '') or '',
+						) if part)
+						if carried.strip():
+							node['_cm_inline'] = carried.rstrip()
 						node['key'] = 'is_owned_by'
 						node['op'] = child.get('op')
 						node['val'] = child.get('val')
-						if child.get('_cm_inline'): node['_cm_inline'] = child['_cm_inline']
-						if '_cm_open' in child: node['_cm_open'] = child['_cm_open'] # rare but possible
-						if '_cm_close' in child: node['_cm_close'] = child['_cm_close']
 						changed_any = True
 
 			elif key == 'random_list':
