@@ -81,10 +81,7 @@ This project is a VS Code extension (`f1r3pr1nc3.paradox-formatter`) that provid
   stand-alone comment line and the blank line that separated the header block from the event fell
   away - `origin_events_3.txt` changed on every second pass. Only a `raw_block` still gets its
   comment above the node: it is printed from captured text and never spells its own brace.
-- The blank line in front of a top-level statement separates it from the statement above it, so
-  the first item of a file - no header comment, no '@variable' in front of it - does not get one
-  (the `i and` in `block_to_string`); a file that opens with a block came out with an empty first
-  line whenever anything else changed.
+- The blank line in front of a top-level statement separates it from the statement above it, so the first item of a file gets none of that kind (the `i and` in `block_to_string`). What a file may open with is an empty line of its own - the first sign then is not script - and that one is *kept*: the parser drops blank lines, so `process_text` reads it off the first token (`tokens[0]['line'] > 1`) and hands it to `block_to_string(..., leading_blank)`. Without it the author's empty first line vanished as soon as anything else in the file changed, and survived only while nothing else did (that path returns the original text). It is never invented: a file that opens straight with script keeps doing so - enforcing it would add an empty first line to the 906 vanilla files that start with `namespace`/`@`, and vanilla itself says nothing there. Two or more empty first lines come back as one.
 - A block with a comment on its own closing brace and a *block* child is not compacted
   (`should_be_compact`): the compact body would put that child's closing brace in front of the
   comment on the same line, and reading the line back hands the comment to the child - which then

@@ -5941,9 +5941,18 @@ def node_to_string(node, depth=0, be_compact=False):
 		if val is None: return f"{indent}{key}{cm_inline}"
 		return f"{indent}{key} {op} {val}{cm_inline}"
 
-def block_to_string(block_list):
-	"""Add empty line before ROOT nodes"""
+def block_to_string(block_list, leading_blank=False):
+	"""Add empty line before ROOT nodes.
+
+	'leading_blank' keeps an empty first line the file already had. A file may open with one - and
+	then its first sign is not real syntax - but the parser drops blank lines, so the renderer has to
+	be told; without it the author's empty first line disappeared as soon as anything else in the
+	file changed (and only stayed while nothing else did, because that path returns the original
+	text). It is never invented for a file that does not start with one.
+	"""
 	lines = []
+	if leading_blank:
+		lines.append("")
 	prev_was_header = False
 	prev_was_comment = False
 	prev_is_block = False
@@ -6009,6 +6018,11 @@ def process_text(content):
 		content = content.replace('\r\n', '\n')
 		tokens = tokenize(content)
 		tree = parse(tokens, content)
+		# Did the file open with an empty line? The parser drops blank lines, so the renderer cannot
+		# see it - and dropping the author's empty first line is exactly what used to happen as soon
+		# as anything else in the file changed. Only *kept*, never invented: a file that opens
+		# straight with script keeps opening with script.
+		leading_blank = bool(tokens) and tokens[0].get('line', 1) > 1
 
 		_ACTIVE_SAFE_NAV = _resolve_safe_navigation_mode(tree)
 		_ACTIVE_XOR_FORM = _resolve_xor_form(tree)
@@ -6028,7 +6042,7 @@ def process_text(content):
 		_clear_fingerprints(optimized_tree)
 
 		# Always re-generate the string to apply formatting changes.
-		new_content = block_to_string(optimized_tree)
+		new_content = block_to_string(optimized_tree, leading_blank)
 		if new_content and not new_content.endswith('\n'):
 			new_content += '\n'
 
