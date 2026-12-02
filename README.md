@@ -38,9 +38,9 @@ Unlike other formatters that delete code context, this formatter treats your cod
     onto a nested block), and a rule that moves a block carries its comments along. That is what
     makes the formatter idempotent: running it on its own output changes nothing.
   * **Preserves Strings:** Strings like `name = "don't split { here }"` are safe from accidental formatting.
-  * **Preserves an empty first line:** a file that opens with one keeps it - and one that opens straight
-    with script does not get one added. (The parser drops blank lines, so the renderer is told
-    whether the first token came after an empty line.)
+  * **Never starts a file with script:** the first sign is an empty line or a comment, so a file that
+    opens with a node or an `@` variable gets an empty first line, and one that already opens with an
+    empty line or a comment keeps exactly that (several empty first lines collapse into one).
   * **Re-indents raw blocks:** the contents of `switch`/`inverted_switch` blocks are script, so they are re-indented line by line - a body line left at column 0 (or indented with spaces) no longer stays collapsed through every run. Template-style blocks (`resource_terms`, `in_breach_of`, `discrete_terms`) are still kept verbatim, because their leading whitespace can be meaningful.
 
 ### 3\. Format Selection (Range Formatting)

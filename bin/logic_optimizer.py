@@ -5944,14 +5944,13 @@ def node_to_string(node, depth=0, be_compact=False):
 def block_to_string(block_list, leading_blank=False):
 	"""Add empty line before ROOT nodes.
 
-	'leading_blank' keeps an empty first line the file already had. A file may open with one - and
-	then its first sign is not real syntax - but the parser drops blank lines, so the renderer has to
-	be told; without it the author's empty first line disappeared as soon as anything else in the
-	file changed (and only stayed while nothing else did, because that path returns the original
-	text). It is never invented for a file that does not start with one.
+	A file never opens with real script: the first sign is an empty line or a comment. So the output
+	starts with an empty line whenever the first item is not a comment - and a file that already had
+	one (before a comment, say) keeps it; 'leading_blank' carries that in, because the parser drops
+	blank lines and the renderer cannot see them. It is never doubled, and an empty file stays empty.
 	"""
 	lines = []
-	if leading_blank:
+	if block_list and (leading_blank or block_list[0].get('type') != 'comment'):
 		lines.append("")
 	prev_was_header = False
 	prev_was_comment = False
@@ -6019,9 +6018,8 @@ def process_text(content):
 		tokens = tokenize(content)
 		tree = parse(tokens, content)
 		# Did the file open with an empty line? The parser drops blank lines, so the renderer cannot
-		# see it - and dropping the author's empty first line is exactly what used to happen as soon
-		# as anything else in the file changed. Only *kept*, never invented: a file that opens
-		# straight with script keeps opening with script.
+		# see it. A file that opens with script gets one anyway (that is the rule), but one that
+		# opens with a comment keeps the empty line it had in front of it.
 		leading_blank = bool(tokens) and tokens[0].get('line', 1) > 1
 
 		_ACTIVE_SAFE_NAV = _resolve_safe_navigation_mode(tree)
@@ -6054,6 +6052,13 @@ def process_text(content):
 			print("[Logic Optimizer] hint: ... and %d more" % (len(LAST_HINTS) - 10), file=sys.stderr)
 		if new_content.strip() != original_content.strip():
 			return new_content, True
+
+		# The empty first line is part of the rule, so adding it counts as a change even when the
+		# rest of the file is already formatted - otherwise this shortcut would hand back the
+		# original and the line would only appear in files that needed another rewrite anyway. Only
+		# the line is added: the rest (line endings, trailing whitespace) stays exactly as written.
+		if new_content[:1] == '\n' and original_content.replace('\r\n', '\n')[:1] != '\n':
+			return '\n' + original_content, True
 
 		return original_content, False
 	except Exception as e:
