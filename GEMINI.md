@@ -42,8 +42,10 @@ This project is a VS Code extension (`f1r3pr1nc3.paradox-formatter`) that provid
 - **The output has to survive a second run.** A rule, or a layout decision, that only holds for
   the pristine text stops holding the moment the file has been saved once - the user sees the file
   change again on the next save. Two shapes of this are worth knowing: a rewrite that leaves work
-  for the next pass (the settle loop is three passes deep, so a rule that can hand itself work
-  should do all of it in one call), and a layout that reads back differently (a comment moved
+  for the next pass (the loop is uncapped, but a pass is a whole-file walk - a rule that can hand
+  itself work should do all of it in one call, and `_settle_list` re-runs the local folds, the
+  combine and the merge on the list a call has just finished, so what used to wait a pass is
+  settled in place), and a layout that reads back differently (a comment moved
   above a node comes back as a comment *node*, and a compact line hands its closing comment to the
   first brace on that line). 'test/logic_optimizer_cases.test.py' asserts a fixpoint for every file
   in test/ - keep that green instead of eyeballing diffs.
@@ -88,13 +90,33 @@ This project is a VS Code extension (`f1r3pr1nc3.paradox-formatter`) that provid
   carried a comment itself, refused to compact, and spread the block out on the next run
   (`biogenesis_events.txt`). The comment stays on the brace it was written after, in one run.
 - The NOT/comparison merge that builds a NOR absorbs the whole run of comparisons in front of
-  it, in one call (`optimize_node_list`, the `(comparison) then (NOT/NOR)` case): 'p1  p2  p3
+  it, in one call (`_merge_negations`, the `(comparison) then (NOT/NOR)` case): 'p1  p2  p3
   NOR { X }' is one conjunction, so every comparison belongs inside as its negation. It used to
   merge exactly the one comparison it was looking at and walk on, so a NOR an 'if' fold left
-  behind pulled in one leaf per pass and the settle loop (three passes) stopped short -
+  behind pulled in one leaf per pass and the old three-pass cap stopped short -
   'origin_events_cosmic_storms.txt' has eight 'resource_stockpile_compare' leaves in front of
   that NOR and was still moving on the next run. The rescan drops one node each time, so it
   terminates; the leaf order is the source order.
+- The stages of `optimize_node_list` are a sequence of walks, and a walk meets each node once,
+  so anything a stage *creates* is only looked at again on the next pass over the whole file.
+  Four cascades of that shape are known, and every one is now settled inside the call:
+  `NOT = { OR = { .. } }` used to wait for the fold that runs after the merge consuming its
+  `NOR` (the merge reads it as a `NOR` itself now, `_nor_children`), a `NOT` a rule creates
+  late (a `NOR` with a single child becomes one, a scope fold wraps a leaf), a block nested in a
+  block built after the flatten stage, and a negation spliced next to a comparison.
+  `_settle_list` runs those four over the list a call has just finished - `_fold_not_shapes`,
+  `_flatten_logic_node`, `_combine_negations`, `_merge_negations` - until none of them changes
+  it. Measured over the 2,536 files of both corpora: 3- and 4-pass files drop from 196 to 136,
+  `shroud_events.txt` (390 KB) from 4.4s to 0.7s, and the output is byte-identical on every
+  file. 92% of a file's time is inside `optimize_node_list`, so a pass saved is the only speed
+  there is - which is why the combine stage is a function now instead of a 122-line block
+  copied into a per-node loop, where it swept the list once per node and the repetition was
+  invisible. The combine and the merge are skipped inside a logical block
+  (`EXPLICIT_LOGIC_KEYS`) on purpose: there the merge absorbs an arm's comparison into the
+  negation, which destroys exactly the common `NOR` the factoring has to see repeated across the
+  arms of an `OR` before it can hoist it out - with the merge running there,
+  `marauder_events.txt` `any_controlled_fleet` copies that `NOR` into all four arms (+286 bytes,
+  same trigger, `NOR { .. }` in place of a hoisted conjunction).
 - `lowercase_keys` sees through a safe-navigation guard: 'ROOT? = { .. }' names the same scope as
   'ROOT', and the guard suffix kept it out of `KEYWORDS_TO_LOWER`. The revert rule then spelled
   it back as 'exists = ROOT' + 'ROOT = { .. }', and only the *next* run lowercased that -

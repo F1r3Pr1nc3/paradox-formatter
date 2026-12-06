@@ -2753,22 +2753,308 @@ def _xor_to_or_nand(xor_node, negated=False):
 	return _or_nand_node(members)
 
 
-def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, guaranteed_scopes=None, if_implication_context=None, break_is_local=True):
+def _nor_children(node):
+	"""Children a merge may lift out of 'node', or None when it is not a negation of a list.
+
+	'NOT = { OR = { x y } }' means 'NOR = { x y }', but the fold that says so runs at the end of
+	'optimize_node_list'. A merge that met the NOT before that fold could only put the whole OR
+	inside the NOR ('NOR = { OR = { x y } }'), which flattened a pass later. Reading the OR's
+	children here gives the fold's result in the same pass.
+
+	A comment on the OR, or any comment inside it, keeps the merge out: the NOR this merge
+	builds is a new node and would drop them. 'NOR' is returned as written - its own fold has
+	already happened.
+	"""
+	if node.get('type') != 'node' or not isinstance(node.get('val'), list):
+		return None
+	if node.get('key') == 'NOR':
+		return node['val']
+	if node.get('key') != 'NOT':
+		return None
+	inner = [child for child in node['val'] if child.get('type') == 'node']
+	if len(inner) != 1 or len(inner) != len(node['val']):
+		return None
+	or_node = inner[0]
+	if or_node.get('key') != 'OR' or not isinstance(or_node.get('val'), list):
+		return None
+	if any(meta in or_node for meta in ('_cm_open', '_cm_inline', '_cm_close', '_cm_preceding')):
+		return None
+	if any(child.get('type') == 'comment' for child in or_node['val']):
+		return None
+	if not any(child.get('type') == 'node' for child in or_node['val']):
+		return None
+	return or_node['val']
+
+def _fold_not_shapes(node):
+	"""Spell a 'NOT' block as the shape it means, or False when it is already that shape.
+
+	'NOR = { x y }' is 'NOT = { OR = { x y } }', 'NAND' is the same over an 'AND', and
+	'NOT = { NOT = { x y } }' is the plain 'AND'. The inner block is spliced into the outer one,
+	which takes its spelling, so every fold removes exactly one wrapper node - calling this until
+	it stops changing anything is safe.
+
+	The walk in 'optimize_node_list' meets each node once, and a rule that creates a NOT late in
+	that walk (a 'NOR' with a single child becomes one, a scope fold wraps a leaf) is therefore
+	only folded on the next pass over the whole file. '_settle_list' calls this again on a list a
+	stage has just finished, which is the same fold without the pass.
+	"""
+	if node.get('type') != 'node' or node.get('key') != 'NOT' or not isinstance(node.get('val'), list):
+		return False
+	children = [child for child in node['val'] if child.get('type') == 'node']
+	if len(children) > 1:
+		node['key'] = 'NOR'
+		return True
+	if len(children) != 1 or not isinstance(children[0].get('val'), list):
+		return False
+	child = children[0]
+	spelling = {'OR': 'NOR', 'AND': 'NAND', 'NOT': 'AND'}.get(child.get('key'))
+	if not spelling:
+		return False
+	node['key'] = spelling
+	node['val'] = [c for c in node['val'] if c.get('type') == 'comment'] + child['val']
+	# The inner block is folded in, so its own comments travel along. 'NOT = { NOT = ... }' joins
+	# the two opening comments with a space; the 'OR'/'AND' spellings append, as they always did.
+	if child.get('key') == 'NOT':
+		if node.get('_cm_open') or child.get('_cm_open'):
+			node['_cm_open'] = (node.get('_cm_open', '') + ' ' + child.get('_cm_open', '')).strip()
+		if '_cm_close' in child: node['_cm_close'] = child['_cm_close']
+	else:
+		if child.get('_cm_open'):
+			node['_cm_open'] = node.get('_cm_open', '') + child['_cm_open']
+		if '_cm_close' in child: node['_cm_close'] = child['_cm_close']
+		if '_cm_inline' in child: node['_cm_inline'] = child['_cm_inline']
+	print({"NOR": "Created NOR from NOT-OR", "NAND": "Created NAND from NOT-AND",
+		"AND": "Removed double negation NOT-NOT"}[spelling], file=sys.stderr)
+	return True
+
+def _combine_negations(node_list, parent_key, guaranteed):
+	"""Merge every run of neighbouring negations in this list into one NOR/NAND block.
+
+	'A = no' next to 'NOT = { x }' is one 'NOT = { A x }', a scope block counts as the negation
+	of its positive form, and a comment inside the run travels to the child it belongs to. A
+	merge can expose another, so one sweep is repeated until the list stops shrinking; each
+	merge removes at least one node, so that ends. It used to be a 122-line stage copied into a
+	per-node loop - one sweep of the list per node in it, with the repetition hidden in the walk.
+	"""
 	changed_any = False
-	# Inside an 'allow'-like trigger block a conditional is rewritten as an OR implication.
-	parent_key = str(parent_key or '')
-	in_if_implication = bool(if_implication_context) or parent_key in TRIGGER_CONTEXT_SCOPES
-	# Scopes an enclosing conjunctive list already asserts exist ('exists = X',
-	# 'X? = { ... }'). A negation may only be pushed into a scope block when the scope
-	# is known to be there, otherwise the block has to keep its own existence check.
-	guaranteed = set(guaranteed_scopes or ())
-	if (parent_key not in GUARD_INHERIT_BLOCKED
-			and not parent_key.startswith(TRIGGER_QUANTIFIER)
-			and not parent_key.startswith(EFFECT_QUANTIFIER)):
-		# In an ANDed list every child has to hold, so a guard anywhere in the list
-		# covers its siblings too. Inside OR/NOR/quantifier lists the children are
-		# ORed or counted instead, and a guard proves nothing about its siblings.
-		guaranteed |= _collect_scope_guards(node_list)
+	while True:
+		if parent_key in NON_NEGATABLE_SCOPES:
+			return node_list, changed_any
+		new_list = []
+		changed = False
+		i = 0
+		while i < len(node_list):
+			node = node_list[i]
+
+			is_candidate_node = _is_negation_node(node)
+			if is_candidate_node and node.get('key') == 'NOT':
+				child_val = node.get('val')
+				if (isinstance(child_val, list) and len(child_val) == 1 and child_val[0].get('key') in ('OR', 'AND')):
+					is_candidate_node = False
+
+			if not is_candidate_node:
+				new_list.append(node)
+				i += 1
+				continue
+
+			if _has_text(node):
+				new_list.append(node)
+				i += 1
+				continue
+
+			# User preference: Avoid Boolean yes conversion in merges (becomes double negation 'no' inside NOR).
+			# But allow 'no' conversion (becomes 'yes' inside NOR).
+			if node.get('val') == 'yes':
+				new_list.append(node)
+				i += 1
+				continue
+
+			# Found a potential start of a mergeable sequence. Look ahead for more.
+			sequence = [node]
+			j = i + 1
+			while j < len(node_list):
+				next_node = node_list[j]
+				is_comment = next_node['type'] == 'comment'
+
+				is_candidate_next_node = _is_negation_node(next_node)
+				if is_candidate_next_node and next_node.get('key') == 'NOT':
+					child_val = next_node.get('val')
+					if (isinstance(child_val, list) and len(child_val) == 1 and child_val[0].get('key') in ('OR', 'AND')):
+						is_candidate_next_node = False
+
+				if is_candidate_next_node:
+					# User preference: avoid Boolean yes conversion in merges
+					if next_node.get('val') == 'yes':
+						break
+
+				if is_candidate_next_node or is_comment:
+					if is_candidate_next_node and _has_text(next_node):
+						break
+					sequence.append(next_node)
+					j += 1
+				else:
+					break
+
+			node_items = [n for n in sequence if n['type'] == 'node']
+
+			# A comment run after the last negation describes whatever follows the merge, not
+			# the merged node, so it stays in the list: '# why' in front of the next branch
+			# used to be swallowed into the NAND/NOT (02_scripted_triggers_machine_age.txt,
+			# where it then read as the comment of a block it had nothing to do with).
+			while len(sequence) > 1 and sequence[-1]['type'] == 'comment':
+				sequence.pop()
+				j -= 1
+
+			# This conversion always requires a pre-existing 'NOT/NOR/NAND'. A scope block
+			# counts as the negation of its positive form as well - scopes are assumed to
+			# exist - so 'from = { NOT = { k } }' merges into the NOR/NAND like any leaf.
+			if len(node_items) > 1 and any(n.get('key') in NEGATION_LOGIC_KEYS for n in node_items):
+				# Merge the sequence into a single NOR/NAND block. A node's comment becomes a
+				# full line in front of the children that node contributes, so it ends up exactly
+				# where that node was once the positive-form wrapper is flattened.
+				combined_children = []
+				for item in sequence:
+					if item['type'] == 'comment':
+						combined_children.append(item)
+						continue
+
+					# Popped before the positive form is built, or its copy would carry it too.
+					item_comments = _take_comment_nodes([item])
+					positive_children = _get_positive_form(item, guaranteed)
+					if item_comments:
+						first = positive_children[0] if positive_children else None
+						if first is not None and first.get('type') == 'node' and isinstance(first.get('val'), list):
+							# 'OR = { c d }' from a NOR: the comment goes inside, in front of c and d.
+							first['val'] = item_comments + list(first['val'])
+						else:
+							positive_children = item_comments + positive_children
+					cm_open = item.get('_cm_open')
+					if cm_open and _carries_comment(positive_children, cm_open):
+						# The positive form is (a copy of) the item and already carries the
+						# comment, so moving it again would print it twice.
+						cm_open = None
+
+					if cm_open and positive_children:
+						if len(positive_children) == 1:
+							first_child = positive_children[0]
+							if first_child['type'] == 'node':
+								if isinstance(first_child.get('val'), list): # it's a block
+									first_child['_cm_open'] = first_child.get('_cm_open','') + cm_open
+								else: # it's a leaf
+									first_child['_cm_inline'] = first_child.get('_cm_inline','') + cm_open
+							else: # probably a comment, so add cm_open as another comment
+								combined_children.append({'type': 'comment', 'val': cm_open.strip()})
+						else: # multiple children from _get_positive_form (only from NOT {A B...})
+							combined_children.append({'type': 'comment', 'val': cm_open.strip()})
+
+					combined_children.extend(positive_children)
+
+				# In an OR context (OR, NOR, NOT parent), (NOT a) OR (NOT b) becomes NAND { a b }
+				# In an AND context (other parents), (NOT a) AND (NOT b) becomes NOR { a b }
+				new_key = 'NOR'
+				if parent_key in ('OR', 'NOR', 'NOT'):
+					new_key = 'NAND'
+
+				new_combined_node = {'key': new_key, 'op': '=',
+					'val': combined_children, 'type': 'node'}
+				new_list.append(new_combined_node)
+				changed = True
+				i = j # Move index past the processed sequence
+			else:
+				# Not enough nodes to merge, or the sequence only contains `key = no` nodes.
+				# Append just the first node and let the loop continue normally.
+				new_list.append(node)
+				i += 1
+
+		if not changed:
+			return node_list, changed_any
+		changed_any = True
+		node_list = new_list
+
+def _flatten_logic_node(node):
+	"""Splice nested OR/AND/NOR/NAND children into the block that holds them.
+
+	'OR = { OR = { a b } c }' is 'OR = { a b c }', 'NOR = { OR = { a b } }' the same, and an
+	'AND' inside a 'NAND' likewise - the parent is one disjunction or conjunction either way.
+	Every splice removes one wrapper, so the scan always ends. It rescans from the same index
+	because the children it inserts there may be nested blocks of the same kind.
+	"""
+	if node.get('type') != 'node' or not isinstance(node.get('val'), list):
+		return False
+	key = node.get('key')
+	if key not in ('OR', 'AND', 'NOR', 'NAND'):
+		return False
+	changed = False
+	i = 0
+	while i < len(node['val']):
+		child = node['val'][i]
+		hoist = False
+		if child['type'] == 'node' and isinstance(child.get('val'), list):
+			child_key = child.get('key')
+			if key in ('AND', 'OR') and child_key == key:
+				hoist = True
+			elif key == 'NOR' and child_key == 'OR':
+				hoist = True
+			elif key == 'NAND' and child_key == 'AND':
+				hoist = True
+
+		if hoist:
+			# Replace the child with its own children, keeping the comments on its braces.
+			new_children = []
+			if child.get('_cm_open'):
+				new_children.append({'type': 'comment', 'val': child.get('_cm_open').strip()})
+			new_children.extend(child['val'])
+			if child.get('_cm_close'):
+				new_children.append({'type': 'comment', 'val': child.get('_cm_close').strip()})
+			node['val'][i:i+1] = new_children
+			changed = True
+			continue
+		i += 1
+	return changed
+
+def _settle_list(node_list, parent_key, guaranteed):
+	"""Fold, combine and merge a finished list until none of the three changes it.
+
+	The walk in 'optimize_node_list' meets every node once, so a 'NOT' a rule creates late in the
+	list (a 'NOR' with a single child becomes one, a scope fold wraps a leaf), a block nested in
+	a block built after the flatten stage, and a negation a stage splices next to a comparison
+	were only settled on the next pass over the whole file: 38% of the files in the vanilla tree
+	needed one, and on the biggest event files that pass was 65-77% of the runtime.
+
+	The combine and the merge are skipped inside a logical block ('AND', 'OR', 'NOR', ...) on
+	purpose. There the merge absorbs the comparison of an arm into a negation, and a NOR that the
+	factoring has to see repeated across the arms of an OR is then no longer repeated: the hoist
+	that would pull it out in front of the OR never happens, and the negation is left copied into
+	every arm ('marauder_events.txt', 'any_controlled_fleet' - same trigger, +286 bytes for the
+	longer spelling). Everywhere else a late look at the list is exactly what is wanted, and it
+	is what makes most files settle on the second pass instead of the fourth.
+	"""
+	changed_any = False
+	while True:
+		folded = False
+		for node in node_list:
+			if _fold_not_shapes(node) or _flatten_logic_node(node):
+				folded = True
+		combined = merged = False
+		if parent_key not in EXPLICIT_LOGIC_KEYS:
+			node_list, combined = _combine_negations(node_list, parent_key, guaranteed)
+			node_list, merged = _merge_negations(node_list, parent_key, guaranteed)
+		if not folded and not combined and not merged:
+			return node_list, changed_any
+		changed_any = True
+
+def _merge_negations(node_list, parent_key, guaranteed):
+	"""Merge a negation with the neighbour that belongs inside it, one NOR/NAND at a time.
+
+	'NOT = { x }' beside 'y = no' is 'NOR = { x y = yes }', a run of those is one NOR, and the
+	shape is the same whichever side the negation sits on. 'guaranteed' holds the scopes an
+	enclosing conjunctive list asserts exist, so a negation may be pushed into a scope block.
+
+	This is the walk at the top of 'optimize_node_list', and again from '_settle_list' once a list
+	has been finished - but not inside a logical block, where a late merge works against the
+	factoring instead of with it (see '_settle_list').
+	"""
+	changed_any = False
 	# New logic for NOT/comparison/NOR merge
 	i = 0
 	new_node_list = []
@@ -2819,11 +3105,17 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 					_negate_numerical_comparison_recursively(negated_comp_node, guaranteed_scopes=guaranteed)
 					if '_cm_inline' in n2: negated_comp_node['_cm_inline'] = n2['_cm_inline']
 					new_nor_children = []
-					if isinstance(n1.get('val'), list): new_nor_children.extend(n1['val'])
+					children = _nor_children(n1)
+					if children is None and isinstance(n1.get('val'), list):
+						children = n1['val']
+					new_nor_children.extend(children or [])
 					for c_idx in range(i + 1, idx2): new_nor_children.append(node_list[c_idx])
 					new_nor_children.append(negated_comp_node)
 					for c_idx in range(idx2 + 1, idx3): new_nor_children.append(node_list[c_idx])
-					if isinstance(n3.get('val'), list): new_nor_children.extend(n3['val'])
+					children = _nor_children(n3)
+					if children is None and isinstance(n3.get('val'), list):
+						children = n3['val']
+					new_nor_children.extend(children or [])
 					new_nor_node = {'key': 'NOR', 'op': '=', 'val': new_nor_children, 'type': 'node'}
 					new_node_list.append(new_nor_node)
 					changed_any = True
@@ -2834,7 +3126,10 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 					_negate_numerical_comparison_recursively(negated_comp_node, guaranteed_scopes=guaranteed)
 					if '_cm_inline' in n2: negated_comp_node['_cm_inline'] = n2['_cm_inline']
 					new_nor_children = []
-					if isinstance(n1.get('val'), list): new_nor_children.extend(n1['val'])
+					children = _nor_children(n1)
+					if children is None and isinstance(n1.get('val'), list):
+						children = n1['val']
+					new_nor_children.extend(children or [])
 					for c_idx in range(i + 1, idx2): new_nor_children.append(node_list[c_idx])
 					new_nor_children.append(negated_comp_node)
 					new_nor_node = {'key': 'NOR', 'op': '=', 'val': new_nor_children, 'type': 'node'}
@@ -2853,7 +3148,10 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 				if '_cm_inline' in n1: negated_comp_node['_cm_inline'] = n1['_cm_inline']
 				new_nor_children = [negated_comp_node]
 				for c_idx in range(i + 1, idx2): new_nor_children.append(node_list[c_idx])
-				if isinstance(n2.get('val'), list): new_nor_children.extend(n2['val'])
+				children = _nor_children(n2)
+				if children is None and isinstance(n2.get('val'), list):
+					children = n2['val']
+				new_nor_children.extend(children or [])
 				new_nor_node = {'key': 'NOR', 'op': '=', 'val': new_nor_children, 'type': 'node'}
 				new_node_list.append(new_nor_node)
 				changed_any = True
@@ -2874,6 +3172,28 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 
 	node_list = new_node_list
 	# End of new logic
+	return node_list, changed_any
+
+def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, guaranteed_scopes=None, if_implication_context=None, break_is_local=True):
+	changed_any = False
+	# Inside an 'allow'-like trigger block a conditional is rewritten as an OR implication.
+	parent_key = str(parent_key or '')
+	in_if_implication = bool(if_implication_context) or parent_key in TRIGGER_CONTEXT_SCOPES
+	# Scopes an enclosing conjunctive list already asserts exist ('exists = X',
+	# 'X? = { ... }'). A negation may only be pushed into a scope block when the scope
+	# is known to be there, otherwise the block has to keep its own existence check.
+	guaranteed = set(guaranteed_scopes or ())
+	if (parent_key not in GUARD_INHERIT_BLOCKED
+			and not parent_key.startswith(TRIGGER_QUANTIFIER)
+			and not parent_key.startswith(EFFECT_QUANTIFIER)):
+		# In an ANDed list every child has to hold, so a guard anywhere in the list
+		# covers its siblings too. Inside OR/NOR/quantifier lists the children are
+		# ORed or counted instead, and a guard proves nothing about its siblings.
+		guaranteed |= _collect_scope_guards(node_list)
+	# New logic for NOT/comparison/NOR merge
+	node_list, merged_any = _merge_negations(node_list, parent_key, guaranteed)
+	if merged_any:
+		changed_any = True
 
 	# Hoist contents of AND blocks if they are directly inside an implicit AND block.
 	# Most scopes are implicit ANDs, so we apply this unless the parent is an explicit logical block.
@@ -2935,169 +3255,12 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 
 	# --- Flatten nested OR/AND/NOR/NAND blocks ---
 	for node in node_list:
-		if node['type'] == 'node' and isinstance(node.get('val'), list):
-			key = node.get('key')
-			if key in ('OR', 'AND', 'NOR', 'NAND'):
-				i = 0
-				while i < len(node['val']):
-					child = node['val'][i]
-
-					hoist = False
-					if child['type'] == 'node' and isinstance(child.get('val'), list):
-						child_key = child.get('key')
-						if key in ('AND', 'OR') and child_key == key:
-							hoist = True
-						elif key == 'NOR' and child_key == 'OR': # NOR={OR}
-							hoist = True
-						elif key == 'NAND' and child_key == 'AND': # NAND={AND}
-							hoist = True
-
-					if hoist:
-						# Replace child with its own children
-						new_children = []
-						if child.get('_cm_open'):
-							new_children.append({'type': 'comment', 'val': child.get('_cm_open').strip()})
-
-						new_children.extend(child['val'])
-
-						if child.get('_cm_close'):
-							new_children.append({'type': 'comment', 'val': child.get('_cm_close').strip()})
-
-						node['val'][i:i+1] = new_children
-						changed_any = True
-						# Rescan from the same index `i` as new items were inserted
-						continue
-					i += 1
-		# Combine consecutive NOTs, 'no' values, and NORs/NANDs into a single block
-		if parent_key in NON_NEGATABLE_SCOPES:
-			new_list = node_list
-		else:
-			new_list = []
-			i = 0
-			while i < len(node_list):
-				node = node_list[i]
-
-				is_candidate_node = _is_negation_node(node)
-				if is_candidate_node and node.get('key') == 'NOT':
-					child_val = node.get('val')
-					if (isinstance(child_val, list) and len(child_val) == 1 and child_val[0].get('key') in ('OR', 'AND')):
-						is_candidate_node = False
-
-				if not is_candidate_node:
-					new_list.append(node)
-					i += 1
-					continue
-
-				if _has_text(node):
-					new_list.append(node)
-					i += 1
-					continue
-
-				# User preference: Avoid Boolean yes conversion in merges (becomes double negation 'no' inside NOR).
-				# But allow 'no' conversion (becomes 'yes' inside NOR).
-				if node.get('val') == 'yes':
-					new_list.append(node)
-					i += 1
-					continue
-
-				# Found a potential start of a mergeable sequence. Look ahead for more.
-				sequence = [node]
-				j = i + 1
-				while j < len(node_list):
-					next_node = node_list[j]
-					is_comment = next_node['type'] == 'comment'
-
-					is_candidate_next_node = _is_negation_node(next_node)
-					if is_candidate_next_node and next_node.get('key') == 'NOT':
-						child_val = next_node.get('val')
-						if (isinstance(child_val, list) and len(child_val) == 1 and child_val[0].get('key') in ('OR', 'AND')):
-							is_candidate_next_node = False
-
-					if is_candidate_next_node:
-						# User preference: avoid Boolean yes conversion in merges
-						if next_node.get('val') == 'yes':
-							break
-
-					if is_candidate_next_node or is_comment:
-						if is_candidate_next_node and _has_text(next_node):
-							break
-						sequence.append(next_node)
-						j += 1
-					else:
-						break
-
-				node_items = [n for n in sequence if n['type'] == 'node']
-
-				# A comment run after the last negation describes whatever follows the merge, not
-				# the merged node, so it stays in the list: '# why' in front of the next branch
-				# used to be swallowed into the NAND/NOT (02_scripted_triggers_machine_age.txt,
-				# where it then read as the comment of a block it had nothing to do with).
-				while len(sequence) > 1 and sequence[-1]['type'] == 'comment':
-					sequence.pop()
-					j -= 1
-
-				# This conversion always requires a pre-existing 'NOT/NOR/NAND'. A scope block
-				# counts as the negation of its positive form as well - scopes are assumed to
-				# exist - so 'from = { NOT = { k } }' merges into the NOR/NAND like any leaf.
-				if len(node_items) > 1 and any(n.get('key') in NEGATION_LOGIC_KEYS for n in node_items):
-					# Merge the sequence into a single NOR/NAND block. A node's comment becomes a
-					# full line in front of the children that node contributes, so it ends up exactly
-					# where that node was once the positive-form wrapper is flattened.
-					combined_children = []
-					for item in sequence:
-						if item['type'] == 'comment':
-							combined_children.append(item)
-							continue
-
-						# Popped before the positive form is built, or its copy would carry it too.
-						item_comments = _take_comment_nodes([item])
-						positive_children = _get_positive_form(item, guaranteed)
-						if item_comments:
-							first = positive_children[0] if positive_children else None
-							if first is not None and first.get('type') == 'node' and isinstance(first.get('val'), list):
-								# 'OR = { c d }' from a NOR: the comment goes inside, in front of c and d.
-								first['val'] = item_comments + list(first['val'])
-							else:
-								positive_children = item_comments + positive_children
-						cm_open = item.get('_cm_open')
-						if cm_open and _carries_comment(positive_children, cm_open):
-							# The positive form is (a copy of) the item and already carries the
-							# comment, so moving it again would print it twice.
-							cm_open = None
-
-						if cm_open and positive_children:
-							if len(positive_children) == 1:
-								first_child = positive_children[0]
-								if first_child['type'] == 'node':
-									if isinstance(first_child.get('val'), list): # it's a block
-										first_child['_cm_open'] = first_child.get('_cm_open','') + cm_open
-									else: # it's a leaf
-										first_child['_cm_inline'] = first_child.get('_cm_inline','') + cm_open
-								else: # probably a comment, so add cm_open as another comment
-									combined_children.append({'type': 'comment', 'val': cm_open.strip()})
-							else: # multiple children from _get_positive_form (only from NOT {A B...})
-								combined_children.append({'type': 'comment', 'val': cm_open.strip()})
-
-						combined_children.extend(positive_children)
-
-					# In an OR context (OR, NOR, NOT parent), (NOT a) OR (NOT b) becomes NAND { a b }
-					# In an AND context (other parents), (NOT a) AND (NOT b) becomes NOR { a b }
-					new_key = 'NOR'
-					if parent_key in ('OR', 'NOR', 'NOT'):
-						new_key = 'NAND'
-
-					new_combined_node = {'key': new_key, 'op': '=',
-						'val': combined_children, 'type': 'node'}
-					new_list.append(new_combined_node)
-					changed_any = True
-					i = j # Move index past the processed sequence
-				else:
-					# Not enough nodes to merge, or the sequence only contains `key = no` nodes.
-					# Append just the first node and let the loop continue normally.
-					new_list.append(node)
-					i += 1
-
-		node_list = new_list
+		if _flatten_logic_node(node):
+			changed_any = True
+	# Combine consecutive NOTs, 'no' values, and NORs/NANDs into a single block.
+	node_list, combined = _combine_negations(node_list, parent_key, guaranteed)
+	if combined:
+		changed_any = True
 
 	# --- TRIGGER CONDITIONAL IN A TRIGGER BLOCK ---
 	# In a trigger list 'if = { limit = L body }' means 'L implies body', i.e.
@@ -4973,66 +5136,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 
 							print(f"Simplified NOT={{{child_key}}} by negating numerical comparison", file=sys.stderr)
 							changed_any = True
-						elif child.get('key') == 'AND' and isinstance(child.get('val'), list):
-							node['key'] = 'NAND'
-							node['val'] = [c for c in node['val'] if c.get('type') == 'comment'] + child['val']
-							# The AND is folded into the NAND, so its own comments travel along.
-							if child.get('_cm_open'):
-								node['_cm_open'] = node.get('_cm_open', '') + child['_cm_open']
-							if '_cm_close' in child:
-								node['_cm_close'] = child['_cm_close']
-							if '_cm_inline' in child:
-								node['_cm_inline'] = child['_cm_inline']
+						elif _fold_not_shapes(node):
 							changed_any = True
-							print("Created NAND from NOT-AND", file=sys.stderr)
-							key = 'NAND'
-						# Double Negation: NOT = { NOT = { ... } } -> ...
-						elif child.get('key') == 'NOT' and isinstance(child.get('val'), list):
-							# Replace NOT node with the content of the child NOT
-							# We need to hoist the child's children up
-							# We also need to merge comments
-							cm_open = node.get('_cm_open', '')
-							child_cm_open = child.get('_cm_open', '')
-
-							node['key'] = 'AND' # Temporary key, will be simplified if single child or merged
-							# Actually, if it's NOT { NOT { A B } }, it means A AND B.
-							# So we can just replace with the list of children of inner NOT.
-							# But wait, node is a single dict. We can't replace it with a list here easily
-							# without restructuring the parent list, which we can't access easily.
-							# BUT, we can turn this node into an AND (implicit) or just change key/val.
-
-							# If inner NOT has multiple children, they are ANDed.
-							# NOT { NOT { A B } } -> A AND B.
-							# So we can change this node to AND = { A B }.
-							# Optimizer later flattens ANDs.
-
-							node['key'] = 'AND'
-							node['op'] = '='
-							node['val'] = [c for c in node['val'] if c.get('type') == 'comment'] + child['val']
-
-							if cm_open or child_cm_open:
-								node['_cm_open'] = (cm_open + ' ' + child_cm_open).strip()
-
-							if '_cm_close' in child: node['_cm_close'] = child['_cm_close']
-
-							changed_any = True
-							print("Removed double negation NOT-NOT", file=sys.stderr)
-							key = 'AND'
-
-						# NOR <=> NOT = { OR ... }
-						elif child.get('key') == 'OR' and isinstance(child.get('val'), list):
-							node['key'] = 'NOR'
-							node['val'] = [c for c in node['val'] if c.get('type') == 'comment'] + child['val']
-							# The OR is folded into the NOR, so its own comments travel along.
-							if child.get('_cm_open'):
-								node['_cm_open'] = node.get('_cm_open', '') + child['_cm_open']
-							if '_cm_close' in child:
-								node['_cm_close'] = child['_cm_close']
-							if '_cm_inline' in child:
-								node['_cm_inline'] = child['_cm_inline']
-							changed_any = True
-							print("Created NOR from NOT-OR", file=sys.stderr)
-							key = 'NOR'
+							key = node['key']
 						# Simplification for `NOT = { key = yes }` to `key = no`
 						elif child.get('val') == 'yes' and not isinstance(child.get('val'), list):
 							cm_open = node.get('_cm_open')
@@ -5620,7 +5726,13 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 					print(f"Normalized {key} != 0 to > 0", file=sys.stderr)
 
 		new_list.append(node)
-	return new_list, changed_any
+	# The stages above splice children into this list, so a 'NOT' or a nested block they
+	# expose has not been spelled out by the walk that opens this call. Settling the list here
+	# keeps that work in this pass instead of another one over the whole file.
+	node_list, settled = _settle_list(new_list, parent_key, guaranteed)
+	if settled:
+		changed_any = True
+	return node_list, changed_any
 
 # --- 8. Output Builder ---
 # Define keys that should always be forced compact if they have no operator or are simple lists
