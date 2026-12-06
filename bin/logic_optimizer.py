@@ -6056,12 +6056,14 @@ def process_text(content):
 		yes_no_lowercased = lowercase_yes_no_values(tree)
 		optimized_tree, logic_changed = optimize_node_list(tree)
 
-		# Loop for stability (max 3 passes)
-		passes = 0
-		while logic_changed and passes < 3:
+		# Re-run until nothing moves. The cap that used to be here (three extra passes) was
+		# silently truncating: a file whose cascade needed a fifth pass was handed back half
+		# converted, and the next save changed it again. Every pass either rewrites something or
+		# reports 'no change', so an uncapped loop ends on its own - the last pass is the proof
+		# that there is nothing left, and on an already formatted file it is the only pass.
+		while logic_changed:
 			_clear_fingerprints(optimized_tree)
 			optimized_tree, logic_changed = optimize_node_list(optimized_tree)
-			passes += 1
 
 		# Clean up cached fingerprints before generating output
 		_clear_fingerprints(optimized_tree)
