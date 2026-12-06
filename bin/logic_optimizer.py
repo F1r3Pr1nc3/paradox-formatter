@@ -2795,7 +2795,8 @@ def _fold_not_shapes(node):
 	'NOR = { x y }' is 'NOT = { OR = { x y } }', 'NAND' is the same over an 'AND', and
 	'NOT = { NOT = { x y } }' is the plain 'AND'. The inner block is spliced into the outer one,
 	which takes its spelling, so every fold removes exactly one wrapper node - calling this until
-	it stops changing anything is safe.
+	it stops changing anything is safe. A 'NOT' holding several conditions negates the
+	conjunction of them, which is the 'NAND' spelling, not the 'NOR' one.
 
 	The walk in 'optimize_node_list' meets each node once, and a rule that creates a NOT late in
 	that walk (a 'NOR' with a single child becomes one, a scope fold wraps a leaf) is therefore
@@ -2806,7 +2807,11 @@ def _fold_not_shapes(node):
 		return False
 	children = [child for child in node['val'] if child.get('type') == 'node']
 	if len(children) > 1:
-		node['key'] = 'NOR'
+		# A NOT's children are AND'd (see '_positive_form_of'), so 'NOT = { a b }' is
+		# 'NAND = { a b }'. Spelling it NOR reads 'not(a or b)' and drops conditions: on
+		# paragon_effects.txt a limit of 'exists = leader' + 'leader = { .. }' lost the
+		# 'a leader exists but has another class' case instead of negating the pair.
+		node['key'] = 'NAND'
 		return True
 	if len(children) != 1 or not isinstance(children[0].get('val'), list):
 		return False
@@ -5068,7 +5073,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			elif key == 'NOT':
 				children_nodes = [n for n in node['val'] if n['type'] == 'node']
 				if len(children_nodes) > 1:
-					node['key'] = 'NOR'
+					# 'NOT = { a b }' negates the conjunction of its children, so it is a NAND;
+					# NOR would negate a disjunction instead and change the meaning.
+					node['key'] = 'NAND'
 					changed_any = True
 				elif len(children_nodes) == 1:
 					child = children_nodes[0]
