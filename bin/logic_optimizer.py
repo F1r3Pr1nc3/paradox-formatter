@@ -499,6 +499,10 @@ def parse(tokens, text):
 			return None, 0
 
 		if token['type'] == 'comment':
+			# The parser drops blank lines, so a comment keeps whether one stood in front of it: the
+			# comment run above a block is printed line for line, and the blanks *inside* the run are
+			# what keeps a comment moved out of an opening brace in place on the next run.
+			token['_blank_before'] = bool(i and tokens[i - 1]['line'] < token['line'] - 1)
 			current_list.append(token)
 			preceding_comments_buffer.append(token)
 			i += 1; continue
@@ -6080,6 +6084,25 @@ def node_to_string(node, depth=0, be_compact=False):
 		if val is None: return f"{indent}{key}{cm_inline}"
 		return f"{indent}{key} {op} {val}{cm_inline}"
 
+def _root_comment_run(block_list):
+	"""Indexes of the comment lines that sit directly above a root block.
+
+	Such a run belongs to the block that follows it: the comment a block carries on its opening
+	brace is printed as the last line of this run (see 'block_to_string'), so this run is exactly
+	what the next run parses back. A blank line the file wrote *inside* the run has to stay where
+	it is, or the block's own blank line moves above the whole run and the layout drifts.
+	"""
+	in_run = set()
+	run = []
+	for index, node in enumerate(block_list):
+		if node.get('type') == 'comment':
+			run.append(index)
+			continue
+		if run and node.get('type') == 'node' and isinstance(node.get('val'), list):
+			in_run.update(run)
+		run = []
+	return in_run
+
 def block_to_string(block_list, leading_blank=False):
 	"""Add empty line before ROOT nodes.
 
@@ -6095,6 +6118,7 @@ def block_to_string(block_list, leading_blank=False):
 	prev_was_comment = False
 	prev_is_block = False
 	prev_node = None
+	owner_run = _root_comment_run(block_list)
 	i = 0
 
 	for node in block_list:
@@ -6117,12 +6141,18 @@ def block_to_string(block_list, leading_blank=False):
 			elif node['type'] == 'raw_block':
 				is_block = True
 
-		if (
+		blank = (
 			(not is_comment_node and not is_var and i and
 			(not prev_was_comment or prev_was_header)) or
 			(comment_is_header and not prev_was_comment and i) or
 			(is_comment_node and prev_is_block)
-		):
+		)
+		# A blank line the file wrote inside the run above a block is part of that run, not of the
+		# block: without it the run and the block glue together and the blank ends up in front of
+		# the run after the next save.
+		if i in owner_run and node.get('_blank_before'):
+			blank = True
+		if blank:
 			lines.append("")
 
 		i += 1
@@ -6133,13 +6163,13 @@ def block_to_string(block_list, leading_blank=False):
 
 		cm_open = node.get('_cm_open')
 		node_to_print = node
-		if cm_open and node['type'] != 'node':
-			# A raw block is printed from its captured text, which the renderer emits as-is
-			# (it never spells that opening brace itself), so a comment written after that brace
-			# has to go above the node or it is lost. A parsed block keeps it on the brace line,
-			# exactly as node_to_string does one level down: moving it above the node turned it
-			# into a stand-alone comment on the next parse, and the blank line in front of it then
-			# disappeared (origin_events_3.txt 'country_event = { # Tombola, fired every year').
+		if cm_open:
+			# A top-level block writes the comment from its opening brace on its own line above it,
+			# where the next run reads it back as the last line of the comment run - which is what
+			# 'owner_run' above understands. A raw block needs this because it is printed from its
+			# captured text and never spells that brace itself; a parsed block gets it only here at
+			# the root - one level down the comment stays on the brace, the way every nested block
+			# in the game files is written.
 			lines.append(cm_open.strip())
 			node_to_print = node.copy() # Shallow copy is enough
 			del node_to_print['_cm_open']

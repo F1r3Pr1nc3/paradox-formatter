@@ -45,9 +45,10 @@ This project is a VS Code extension (`f1r3pr1nc3.paradox-formatter`) that provid
   for the next pass (the loop is uncapped, but a pass is a whole-file walk - a rule that can hand
   itself work should do all of it in one call, and `_settle_list` re-runs the local folds, the
   combine and the merge on the list a call has just finished, so what used to wait a pass is
-  settled in place), and a layout that reads back differently (a comment moved
-  above a node comes back as a comment *node*, and a compact line hands its closing comment to the
-  first brace on that line). 'test/logic_optimizer_cases.test.py' asserts a fixpoint for every file
+  settled in place), and a layout that reads back differently (a comment moved above a node comes
+  back as a comment *node* - which is why the blank in front of such a run lives on the token, see
+  the root-brace bullet below - and a compact line hands its closing comment to the first brace on
+  that line). 'test/logic_optimizer_cases.test.py' asserts a fixpoint for every file
   in test/ - keep that green instead of eyeballing diffs.
 ## Known State & Recent Fixes
 - The `logic_optimizer.py` horizontal merging step was updated to prevent merging structural block keywords (like `limit`, `trigger`) into `NOR` logic gates during numerical/boolean negation routines.
@@ -77,12 +78,18 @@ This project is a VS Code extension (`f1r3pr1nc3.paradox-formatter`) that provid
 - The `if`/`if` -> `if`/`else_if` reorder finds its leaf inside a `NOR` as well, which is what an already formatted file needs: the always-on NOR merging turns the first limit's negated conditions into one `NOR = { is_colony = yes  is_star = yes  ... }`, so the `is_colony = no` the second `if` negates no longer exists at the top of the limit. The rule now reads the NOR's children (one of them equals the second limit, so the NOR asserts its negation) and drops that child from the NOR - leaving the rest, or a `NOT = { ... }` when one child remains, or dropping the conjunct when none does - instead of the whole leaf. The single-condition guard counts a NOR conjunct as several conditions for that case. Without this the chain could only be formed on a pristine file (`cosmic_storms_events_1.txt` cstorms.8500, where the extension's default 'conversions off' pass NOR-izes the limit first and the chain never came back). A comment stops the reorder only when it sits on the leaf being dropped, which would take it along (`caravaneer_scripted_effects.txt`: 'has_country_flag = fleet2deal8 # Unique Planetary Deposit'); a comment on the NOR's brace or on another child stays with the block that survives, and the reorder goes ahead. Vanilla 4.4: 3 files change, all pure reorders - `anomaly_events_3.txt`, `crisis_events_3.txt` (the media_coverage and is_hive_empire chains) and `nomads_effects.txt` (a two-leaf NOR reduced to `NOT = { is_planet_class = pc_shattered }`), each fixpoint with the line multiset unchanged apart from `if` -> `else_if`.
 - Two blanket comment guards are gone, per the design rules above: the OR -> if/else fold no longer refuses when the OR itself carries a comment (it moves onto the `if` with `_attach_comments`), and the if/if reorder no longer refuses over comments in either limit - both conditionals and both limits are kept, so a comment on a brace or on another condition stays where it is, and only a comment on the condition that is dropped stops the reorder.
 - The OR -> if/else fold looks for its complementary pair in the *expanded* reading of both arms (`_conjunctive_view(..., expand=True)`), because the always-on NOR merging hides it one level down: `on_action_events_2.txt` action.110 is `AND = { M  from = { NOR = { M  N } } }` against `AND = { NOR = { N  M }  from = { M } }` once a file has been formatted, and the pair (M, not M) only exists inside those NORs - so the trigger kept an OR that folds from the pristine text. The branches are rebuilt from their own children through `_without_conjunct`, which takes the consumed condition out of the list *or* out of the NOR that asserted it (matching by identity **and** equality, since an expanded reading builds fresh nodes - identity alone silently matched nothing and the fold quietly stopped happening in 01_anomaly_categories.txt), so nothing is un-NORed unless the consumed condition sat inside one. Building the bodies from the expanded reading was the first attempt and is wrong: it un-NORed origin_events_3.txt's if/else into three loose NOTs and left the file a non-fixpoint. Vanilla 4.4: one file changes, 09_scripted_triggers_nomads.txt, where `OR = { AND = { OR{t1,t2}  NOR{sacred,heirs,cruise} }  AND = { cruise  planetfall } }` becomes `if = { limit = { cruise } planetfall } else = { OR{t1,t2}  NOR{sacred,heirs} }` - equivalent and a fixpoint.
-- A top-level block keeps a comment written after its opening brace on that brace
-  ('country_event = { # Tombola, fired every year'), the way every nested block always did
-  (`block_to_string`). It used to be printed above the event, so the next run read it back as a
-  stand-alone comment line and the blank line that separated the header block from the event fell
-  away - `origin_events_3.txt` changed on every second pass. Only a `raw_block` still gets its
-  comment above the node: it is printed from captured text and never spells its own brace.
+- A top-level block writes the comment from its opening brace on its own line above it
+  ('# Tombola, fired every year' over 'country_event = {'), where a nested block keeps it on the
+  brace - every nested block in the game files is written that way, and a root block is never
+  removed by a rewrite, so the comment cannot end up without its owner. What makes the move a
+  fixpoint is the blank line: the parser drops blank lines, so a comment token remembers whether
+  one stood in front of it (`_blank_before`, set in `parse`), and `block_to_string` reads the run
+  of comment lines that ends directly above a block as that block's own header
+  (`_root_comment_run`) - the blank the block would have had goes above the run, and a blank the
+  file wrote *inside* the run stays inside it. Without that second half every file with a header
+  block lost the blank on the next save (`origin_events_3.txt`, which is why the move was
+  reverted once); with it, 664 of the 2,536 files of both corpora move a comment, the trees
+  compared with comments stripped are identical on all of them, and none changes on a second run.
 - A file never opens with real script - the first sign is an empty line or a comment. `block_to_string` emits an empty first line whenever the first item is not a comment, so a file that opens with a node or an `@` variable gets one (906 of the 2188 vanilla events/common files, 21 of the 348 in the 4.4.6 fix corpus) and one that opens with a comment keeps exactly what it had - `process_text` reads a leading empty line off the first token (`tokens[0]['line'] > 1`) and passes it in as `leading_blank`, because the parser drops blank lines. Several empty first lines collapse into one. The empty first line is also special among the blank lines: the one in front of a top-level statement separates it from the statement above it (so the first item gets none of that kind, the `i and`), and adding the file's own line counts as a change even when nothing else is wrong - otherwise the 'nothing changed, hand back the original text' shortcut would leave it out of every file that was already formatted, and only the original text is prefixed with it so line endings and trailing whitespace stay untouched.
 - A block with a comment on its own closing brace and a *block* child is not compacted
   (`should_be_compact`): the compact body would put that child's closing brace in front of the
