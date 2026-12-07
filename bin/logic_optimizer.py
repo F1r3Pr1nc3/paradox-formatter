@@ -1971,45 +1971,45 @@ def _setup_block_guard(first, second):
 
 
 def _dead_nor_scope_block(node):
-	"""Recognise the broken 'NOR = { exists = X  X = { C.. } }' leftover.
+	"""Recognise the broken 'NOR = { exists = X  X = { C.. }  .. }' leftover.
 
-	While X exists the first child is true, so the NOR is false no matter the second
-	child; while X is missing the block cannot be true either. The pattern is what an
-	older, broken conversion produced from a guarded, negated block ('X exists' AND X does
-	not match C..), so it is repaired into that form - see the caller. Only the exact shape
-	with the same scope on both sides is accepted; a NOR that guards plain conditions
+	While X exists the guard child is true, so the NOR is false no matter what else is in it;
+	while X is missing the block cannot be true either. The pattern is what an older, broken
+	conversion produced from a guarded, negated block ('X exists' AND X does not match C..), so
+	it is repaired into that form - see the caller. The guard has to be an 'exists' leaf and the
+	block it guards the one child naming the same scope; a NOR that guards plain conditions
 	('NOR = { exists = x  has_planet_flag = y }') is valid script and is left alone.
 
-	A block with several conditions is the same shape: the NOR reads 'X does not exist' and
-	drops them whatever the intent was (while X exists its first child is true, while it is
-	missing the block cannot be true either), so restoring them as the conjunction the tool
-	meant to write - 'not (X exists and C..)' - is the only reading that keeps them.
+	The block may hold several conditions, and the NOR may hold further children beside the
+	pair: the NOR reads 'X does not exist' and drops all of them whatever the intent was, so
+	restoring them as the conjunction the tool meant to write - 'not (X exists and C..)' - is
+	the only reading that keeps them.
+
+	Returns (scope name, block, guard) or None.
 	"""
 	if str(node.get('key', '')) != 'NOR' or not isinstance(node.get('val'), list):
 		return None
 	children = [c for c in node['val'] if c.get('type') == 'node']
-	if len(children) != 2:
+	guards = [c for c in children
+		if str(c.get('key', '')) == 'exists' and c.get('op') == '='
+		and c.get('val') and not isinstance(c.get('val'), list)]
+	# Exactly one guard: two of them are not the shape this repair knows, and guessing which
+	# one the old conversion meant would be inventing script.
+	if len(guards) != 1:
 		return None
-	guard_name = None
-	block = None
-	for child in children:
-		key = str(child.get('key', ''))
-		if key == 'exists' and child.get('op') == '=' and child.get('val') and not isinstance(child.get('val'), list):
-			guard_name = str(child['val'])
-			continue
-		if block is not None:
-			return None
-		block = child
-	if not guard_name or block is None:
+	guard = guards[0]
+	guard_name = str(guard['val'])
+	if not _is_known_scope(guard_name):
 		return None
-	if not isinstance(block.get('val'), list) or _is_safe_nav_key(block.get('key', '')):
+	blocks = [c for c in children
+		if isinstance(c.get('val'), list) and not _is_safe_nav_key(c.get('key', ''))
+		and str(c.get('key', '')).lower() == guard_name.lower()]
+	if len(blocks) != 1:
 		return None
-	if str(block.get('key', '')).lower() != guard_name.lower() or not _is_known_scope(guard_name):
+	block = blocks[0]
+	if not [c for c in block['val'] if c.get('type') == 'node']:
 		return None
-	block_children = [c for c in block['val'] if c.get('type') == 'node']
-	if not block_children:
-		return None
-	return guard_name, block
+	return guard_name, block, guard
 
 
 def _contains_exception_key(nodes, depth=0):
@@ -4038,11 +4038,11 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# --- REPAIR 'NOR = { exists = X  X = { C.. } }' ---
 	# The shape is the rename of a negated, guarded block: 'NOT = { exists = X  X = { C.. } }',
 	# i.e. 'not(E and C)', which older versions wrote as a NOR. It is restored to the form the tool
-	# writes for that input today - 'NOT = { X? = { C.. } }' - by putting the NOT back and folding
-	# the guard, which also makes the repair a fixpoint. Flipping the block instead and wrapping it
-	# as 'X? = { NOT = { C.. } }' negated the other half of the pair ('E and C' for 'not(E and C)').
-	# Only this exact shape is repaired, and in every mode: with safe navigation on it becomes
-	# 'NOT = { X? = { C.. } }', without it the NAND spelling of the same statement.
+	# writes for that input today - 'NOT = { X? = { C.. } .. }' - by putting the NOT back and
+	# folding the guard, which also makes the repair a fixpoint. Flipping the block instead and
+	# wrapping it as 'X? = { NOT = { C.. } }' negated the other half of the pair ('E and C' for
+	# 'not(E and C)'). Every mode repairs it: with safe navigation on it becomes the folded NOT,
+	# without it the NAND spelling of the same statement.
 	if _ACTIVE_SAFE_NAV in ('fold', 'revert', 'ignore'):
 		for idx in range(len(node_list)):
 			node = node_list[idx]
@@ -4051,36 +4051,34 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			dead = _dead_nor_scope_block(node)
 			if not dead:
 				continue
-			scope_name, block = dead
+			scope_name, block, guard = dead
 			if _ACTIVE_SAFE_NAV != 'fold':
 				# Nothing to fold into without the '?' spelling: 'NOR = { exists = X  X = { C.. } }'
 				# negates a disjunction, the 'NAND' of the same children negates the conjunction
-				# this block was meant to be.
+				# this block was meant to be. Only this spelling is tagged: the folded NOT below is
+				# the same negation the file already expressed ('NOT' and a one-child 'NOR' are the
+				# same thing), while the NAND is a different statement than the one on disk.
 				node['key'] = 'NAND'
 				if WITH_VFIX:
-					# Tag the repair on the node that stays, like the '?' spelling below.
 					node['_cm_open'] = node.get('_cm_open', '') + ' # Vfix'
 				changed_any = True
 				print(f"Repaired dead NOR into NAND: {scope_name}", file=sys.stderr)
 				continue
-			guard = next((c for c in node.get('val', [])
-				if c.get('type') == 'node' and c is not block), None)
-			# Comments that sat on the guard or between the two children stay with the block that
+			# Fold the guard into the block ('X? = { C.. }') and keep every other child where it
+			# was - the block now asserts the existence itself, so the guard goes.
+			# Comments that sat on the guard or between the children stay with the block that
 			# now carries the guard, and the guard's own comments move onto its opening brace.
 			carried = [c for c in node.get('val', []) if c.get('type') == 'comment']
-			if guard is not None:
-				if isinstance(guard.get('val'), list):
-					carried += [c for c in guard['val'] if c.get('type') == 'comment']
-				for meta in ('_cm_inline', '_cm_open', '_cm_close'):
-					text = guard.get(meta)
-					if text and not _carries_comment([block], text):
-						block['_cm_open'] = block.get('_cm_open', '') + text
+			if isinstance(guard.get('val'), list):
+				carried += [c for c in guard['val'] if c.get('type') == 'comment']
+			for meta in ('_cm_inline', '_cm_open', '_cm_close'):
+				text = guard.get(meta)
+				if text and not _carries_comment([block], text):
+					block['_cm_open'] = block.get('_cm_open', '') + text
 			block['key'] = scope_name + '?'
+			remaining = [c for c in node['val'] if c is not guard]
 			node['key'] = 'NOT'
-			node['val'] = carried + [block]
-			if WITH_VFIX:
-				# Mark the repair on the node that stays, after any comment it already carries.
-				node['_cm_open'] = node.get('_cm_open', '') + ' # Vfix'
+			node['val'] = carried + remaining
 			changed_any = True
 			print(f"Repaired dead NOR into a negated scope block: {scope_name}?", file=sys.stderr)
 
