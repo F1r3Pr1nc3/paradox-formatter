@@ -1979,6 +1979,11 @@ def _dead_nor_scope_block(node):
 	not match C..), so it is repaired into that form - see the caller. Only the exact shape
 	with the same scope on both sides is accepted; a NOR that guards plain conditions
 	('NOR = { exists = x  has_planet_flag = y }') is valid script and is left alone.
+
+	A block with several conditions is the same shape: the NOR reads 'X does not exist' and
+	drops them whatever the intent was (while X exists its first child is true, while it is
+	missing the block cannot be true either), so restoring them as the conjunction the tool
+	meant to write - 'not (X exists and C..)' - is the only reading that keeps them.
 	"""
 	if str(node.get('key', '')) != 'NOR' or not isinstance(node.get('val'), list):
 		return None
@@ -2002,9 +2007,7 @@ def _dead_nor_scope_block(node):
 	if str(block.get('key', '')).lower() != guard_name.lower() or not _is_known_scope(guard_name):
 		return None
 	block_children = [c for c in block['val'] if c.get('type') == 'node']
-	# Only a single condition: with several the repair would have to guess whether the block
-	# was negated as a whole ('not (a and b)') or condition by condition ('not a and not b').
-	if len(block_children) != 1:
+	if not block_children:
 		return None
 	return guard_name, block
 
@@ -2344,10 +2347,11 @@ def _empty_body_if_else(node_list, idx):
 	or_node = {'key': 'OR', 'op': '=', 'val': or_children, 'type': 'node'}
 	trigger_nodes = [c for c in limit_children + else_children if c.get('type') == 'node']
 	# The pieces the effect-side fold needs: it keeps the conditional and negates its limit
-	# instead of turning the pair into an OR, and it moves the empty body's comments out.
+	# instead of turning the pair into an OR. A comment inside the body is not carried: it
+	# describes script that is not there, and the fold is about to put the else script in its
+	# place ('_empty_body_if_else' callers drop it on purpose - see the note there).
 	return {'or': or_node, 'else_idx': j, 'trigger_nodes': trigger_nodes,
-		'limit_children': limit_children, 'else_children': else_children, 'between': between,
-		'body_comments': [c for c in children if c.get('type') == 'comment']}
+		'limit_children': limit_children, 'else_children': else_children, 'between': between}
 
 def _splice_single_item_arms(or_node):
 	"""Replace 'AND = { X }' (and 'OR'/'this') arms of an OR with 'X' where X is the only node.
@@ -3355,11 +3359,11 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 						new_limit = {'key': 'limit', 'op': '=', 'val': negated, 'type': 'node'}
 						node_list[idx]['val'] = [new_limit] + empty['between'] + empty['else_children']
 						del node_list[idx + 1:empty['else_idx'] + 1]
-						# The comments of the empty body say why there was nothing to run, so
-						# they read best right above the conditional they emptied.
-						if empty['body_comments']:
-							node_list[idx:idx] = empty['body_comments']
-							idx += len(empty['body_comments'])
+						# A comment inside the emptied body described *that* body ('Do nothing, the
+						# leader already matches'). The fold has just turned the pair upside down -
+						# the then-side runs the else script now - so keeping it above the new 'if'
+						# would label code that does exactly what the comment rules out. It goes with
+						# the body it described: this is the one conversion that drops a comment.
 						changed_any = True
 						print("Folded empty-bodied effect if/else into one if", file=sys.stderr)
 						idx += 1
@@ -4004,8 +4008,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# writes for that input today - 'NOT = { X? = { C.. } }' - by putting the NOT back and folding
 	# the guard, which also makes the repair a fixpoint. Flipping the block instead and wrapping it
 	# as 'X? = { NOT = { C.. } }' negated the other half of the pair ('E and C' for 'not(E and C)').
-	# Only this exact shape is repaired, and only when creating safe navigation is wanted at all.
-	if _ACTIVE_SAFE_NAV == 'fold':
+	# Only this exact shape is repaired, and in every mode: with safe navigation on it becomes
+	# 'NOT = { X? = { C.. } }', without it the NAND spelling of the same statement.
+	if _ACTIVE_SAFE_NAV in ('fold', 'revert', 'ignore'):
 		for idx in range(len(node_list)):
 			node = node_list[idx]
 			if node.get('type') != 'node' or str(node.get('key', '')) != 'NOR':
@@ -4014,6 +4019,14 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			if not dead:
 				continue
 			scope_name, block = dead
+			if _ACTIVE_SAFE_NAV != 'fold':
+				# Nothing to fold into without the '?' spelling: 'NOR = { exists = X  X = { C.. } }'
+				# negates a disjunction, the 'NAND' of the same children negates the conjunction
+				# this block was meant to be.
+				node['key'] = 'NAND'
+				changed_any = True
+				print(f"Repaired dead NOR into NAND: {scope_name}", file=sys.stderr)
+				continue
 			guard = next((c for c in node.get('val', [])
 				if c.get('type') == 'node' and c is not block), None)
 			# Comments that sat on the guard or between the two children stay with the block that
