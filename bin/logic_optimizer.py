@@ -2897,10 +2897,6 @@ def _combine_negations(node_list, parent_key, guaranteed):
 				child_val = node.get('val')
 				if (isinstance(child_val, list) and len(child_val) == 1 and child_val[0].get('key') in ('OR', 'AND')):
 					is_candidate_node = False
-			# A repaired dead-NOR pair stays beside the NOR of the children it left behind: a
-			# merge would spell the split pair back into one block.
-			if is_candidate_node and _is_repaired_dead_nor(node):
-				is_candidate_node = False
 
 			if not is_candidate_node:
 				new_list.append(node)
@@ -2931,8 +2927,6 @@ def _combine_negations(node_list, parent_key, guaranteed):
 					child_val = next_node.get('val')
 					if (isinstance(child_val, list) and len(child_val) == 1 and child_val[0].get('key') in ('OR', 'AND')):
 						is_candidate_next_node = False
-				if is_candidate_next_node and _is_repaired_dead_nor(next_node):
-					is_candidate_next_node = False
 
 				if is_candidate_next_node:
 					# User preference: avoid Boolean yes conversion in merges
@@ -3226,47 +3220,20 @@ def _merge_negations(node_list, parent_key, guaranteed):
 	# End of new logic
 	return node_list, changed_any
 
-def _is_repaired_dead_nor(node):
-	"""True for 'NAND = { exists = X  X = { .. } }', the pair the dead-NOR repair writes.
-
-	The leftover children keep a 'NOR' of their own next to it, and the combine stage merges a
-	run of negations into one block - which would spell the split pair back into a single NOR.
-	This is what tells the two apart: the NAND of an existence guard and the block it guards.
-	"""
-	if str(node.get('key', '')) == 'NOT' and isinstance(node.get('val'), list):
-		# The fold spelling of the same pair: 'NOT = { X? = { C.. } }'.
-		nodes = [c for c in node['val'] if c.get('type') == 'node']
-		return (len(nodes) == 1 and isinstance(nodes[0].get('val'), list)
-			and _is_safe_nav_key(nodes[0].get('key', '')))
-	if str(node.get('key', '')) != 'NAND' or not isinstance(node.get('val'), list):
-		return False
-	nodes = [c for c in node['val'] if c.get('type') == 'node']
-	if len(nodes) != 2:
-		return False
-	guard = next((c for c in nodes
-		if str(c.get('key', '')) == 'exists' and not isinstance(c.get('val'), list)), None)
-	if guard is None or not guard.get('val'):
-		return False
-	name = str(guard['val']).lower()
-	return any(c is not guard and isinstance(c.get('val'), list)
-		and str(c.get('key', '')).lower() == name for c in nodes)
-
-
 def _repair_dead_nor_scopes(node_list):
 	"""Repair the leftover 'NOR = { exists = X  X = { C.. } .. }' nodes of this list, in place.
 
 	Returns True when a node was rewritten. Called at the top of 'optimize_node_list', before the
 	conditional rewrites: the empty-body fold would otherwise negate such a NOR first and, taking
 	the NOR's positive form, turn the whole condition into an OR - the one reading that loses
-	every child ('paragon_effects.txt', 'set_starting_governor_effect', where the leftover sat in
-	the limit of an if/else with an empty body).
+	every child ('paragon_effects.txt', 'set_starting_governor_effect').
 
 	Only the dead pair moves: 'NOR = { exists = X  X = { C.. } }' is the rename of a negated,
-	guarded block ('NOT = { exists = X  X = { C.. } }', i.e. 'not(E and C)'), which older
-	versions wrote as a NOR, so it is restored to the form the tool writes for that input today -
-	'NOT = { X? = { C.. } }', or the 'NAND' spelling of the same statement when safe navigation
-	is off. The children that are not part of such a pair were conditions of the NOR and still
-	are: they keep a NOR of their own, which is ordinary script.
+	guarded block ('NOT = { exists = X  X = { C.. } }', i.e. 'not(E and C)'), which older versions
+	wrote as a NOR. The pair is put back together as the conjunction it is and the NOR around it
+	does the negating - 'NOR = { AND = { exists = X  X = { C.. } } .. }', or, with safe
+	navigation, 'NOR = { X? = { C.. } .. }'. The children that are not part of a pair stay as
+	they were: they were conditions of the NOR, not of the pair.
 	"""
 	# --- REPAIR 'NOR = { exists = X  X = { C.. } }' ---
 	# Flipping the block instead and wrapping it as 'X? = { NOT = { C.. } }' negated the other
@@ -3285,9 +3252,8 @@ def _repair_dead_nor_scopes(node_list):
 			idx += 1
 			continue
 		names = ', '.join(name for name, _block, _guard in pairs)
-		guard_ids = set(id(guard) for _name, _block, guard in pairs)
-		block_ids = set(id(block) for _name, block, _guard in pairs)
-		nodes = []
+		replacement = {}
+		paired_blocks = set()
 		for name, block, guard in pairs:
 			# A guard's own comments move onto the block's opening brace.
 			carried = []
@@ -3297,34 +3263,34 @@ def _repair_dead_nor_scopes(node_list):
 				text = guard.get(meta)
 				if text and not _carries_comment([block], text):
 					block['_cm_open'] = block.get('_cm_open', '') + text
+			paired_blocks.add(id(block))
 			if _ACTIVE_SAFE_NAV == 'fold':
+				# 'X? = { C.. }' already reads 'E and C', which is exactly what the NOR has to
+				# negate: the pair collapses into that one child.
 				block['key'] = name + '?'
-				pair = {'key': 'NOT', 'op': '=', 'val': carried + [block], 'type': 'node'}
+				replacement[id(guard)] = carried + [block]
 			else:
-				# Nothing to fold into without the '?' spelling: the 'NAND' of the same children
-				# negates the conjunction this block was meant to be. Only this spelling is
-				# tagged - the folded NOT above is the same negation the file already expressed
-				# ('NOT' and a one-child 'NOR' are the same thing), while the NAND is a different
-				# statement than the one on disk.
-				pair = {'key': 'NAND', 'op': '=', 'val': carried + [guard, block], 'type': 'node'}
-				if WITH_VFIX:
-					pair['_cm_open'] = pair.get('_cm_open', '') + ' # Vfix'
-			nodes.append(pair)
-		# Everything else stays a NOR: those children were conditions of it, not of the pair.
-		leftovers = [c for c in node.get('val')
-			if id(c) not in guard_ids and id(c) not in block_ids]
-		if any(c.get('type') == 'node' for c in leftovers):
-			nodes.append({'key': 'NOR', 'op': '=', 'val': leftovers, 'type': 'node'})
-		elif leftovers:
-			nodes[0]['val'] = leftovers + nodes[0]['val']
-		if node.get('_cm_open'):
-			# The comment on the old NOR's brace follows the node that takes its place.
-			nodes[0]['_cm_open'] = node['_cm_open'] + nodes[0].get('_cm_open', '')
-		node_list[idx:idx + 1] = nodes
+				# Nothing to fold into without the '?': the pair keeps its conjunction and the NOR
+				# around it negates the whole of it.
+				pair = {'key': 'AND', 'op': '=', 'val': carried + [guard, block], 'type': 'node'}
+				replacement[id(guard)] = [pair]
+		new_val = []
+		for child in node['val']:
+			if id(child) in replacement:
+				new_val.extend(replacement[id(child)])
+			elif id(child) in paired_blocks:
+				continue
+			else:
+				new_val.append(child)
+		node['val'] = new_val
+		# With nothing else in the NOR its one child turns it into a NOT, and that fold spells
+		# the pair as the NAND of its two conditions - tag that conversion, and only that one.
+		if (WITH_VFIX and _ACTIVE_SAFE_NAV != 'fold'
+				and len([c for c in new_val if c.get('type') == 'node']) == 1):
+			node['_cm_open'] = node.get('_cm_open', '') + ' # Vfix'
 		changed = True
-		print(f"Repaired dead NOR into {'a negated scope block' if _ACTIVE_SAFE_NAV == 'fold' else 'NAND'}:"
-			f" {names}", file=sys.stderr)
-		idx += len(nodes)
+		print(f"Repaired dead NOR around {names}", file=sys.stderr)
+		idx += 1
 	return changed
 
 def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, guaranteed_scopes=None, if_implication_context=None, break_is_local=True):
