@@ -2291,6 +2291,16 @@ def _conditional_limit_and_body(cond_node):
 	limit_nodes = [c for c in limit_node.get('val', []) if c.get('type') == 'node']
 	return {'limit': limit_nodes, 'limit_node': limit_node, 'body': body_nodes}
 
+def _looks_like_script(text):
+	"""True when a comment reads as commented-out script rather than prose.
+
+	The text is what follows the '#'; a line that carries an operator, a brace or a macro
+	bracket is a piece of script its author disabled ('# custom_tooltip = distar.2030.a.tooltip.
+	mat', '# [[GENDER]'), and it is kept even in the one conversion that drops a comment. Prose
+	('Do nothing, the leader already matches') has none of them.
+	"""
+	return any(char in str(text) for char in '={}[]')
+
 def _empty_body_if_else(node_list, idx):
 	"""Recognise 'if = { limit = L }' followed by 'else = { B }' (an empty if-body).
 
@@ -2347,11 +2357,12 @@ def _empty_body_if_else(node_list, idx):
 	or_node = {'key': 'OR', 'op': '=', 'val': or_children, 'type': 'node'}
 	trigger_nodes = [c for c in limit_children + else_children if c.get('type') == 'node']
 	# The pieces the effect-side fold needs: it keeps the conditional and negates its limit
-	# instead of turning the pair into an OR. A comment inside the body is not carried: it
-	# describes script that is not there, and the fold is about to put the else script in its
-	# place ('_empty_body_if_else' callers drop it on purpose - see the note there).
+	# instead of turning the pair into an OR. A comment inside the body is reported so the
+	# callers can sort it: prose described the body that is going away, a line that reads as
+	# disabled script is kept ('_looks_like_script').
 	return {'or': or_node, 'else_idx': j, 'trigger_nodes': trigger_nodes,
-		'limit_children': limit_children, 'else_children': else_children, 'between': between}
+		'limit_children': limit_children, 'else_children': else_children, 'between': between,
+		'body_comments': [c for c in children if c.get('type') == 'comment']}
 
 def _splice_single_item_arms(or_node):
 	"""Replace 'AND = { X }' (and 'OR'/'this') arms of an OR with 'X' where X is the only node.
@@ -2793,14 +2804,16 @@ def _nor_children(node):
 		return None
 	return or_node['val']
 
-def _fold_not_shapes(node):
+def _fold_not_shapes(node, guaranteed=None):
 	"""Spell a 'NOT' block as the shape it means, or False when it is already that shape.
 
 	'NOR = { x y }' is 'NOT = { OR = { x y } }', 'NAND' is the same over an 'AND', and
 	'NOT = { NOT = { x y } }' is the plain 'AND'. The inner block is spliced into the outer one,
 	which takes its spelling, so every fold removes exactly one wrapper node - calling this until
 	it stops changing anything is safe. A 'NOT' holding several conditions negates the
-	conjunction of them, which is the 'NAND' spelling, not the 'NOR' one.
+	conjunction of them, which is the 'NAND' spelling, not the 'NOR' one - unless every child is
+	a negation itself, where the double negation cancels and the result is the 'OR' of their
+	positive forms ('NOT = { a = no  b = no }' is 'a = yes OR b = yes').
 
 	The walk in 'optimize_node_list' meets each node once, and a rule that creates a NOT late in
 	that walk (a 'NOR' with a single child becomes one, a scope fold wraps a leaf) is therefore
@@ -2815,6 +2828,17 @@ def _fold_not_shapes(node):
 		# 'NAND = { a b }'. Spelling it NOR reads 'not(a or b)' and drops conditions: on
 		# paragon_effects.txt a limit of 'exists = leader' + 'leader = { .. }' lost the
 		# 'a leader exists but has another class' case instead of negating the pair.
+		# With every child a negation the AND of them negates into a disjunction instead -
+		# the double negation cancels - which is exactly what the OR spelling says.
+		if all(_is_negation_node(child) for child in children):
+			positive = []
+			for child in children:
+				positive.extend(_get_positive_form(child, guaranteed))
+			if any(entry.get('type') == 'node' for entry in positive):
+				node['key'] = 'OR'
+				node['val'] = [c for c in node['val'] if c.get('type') == 'comment'] + positive
+				print("Turned a negated conjunction of negations into an OR", file=sys.stderr)
+				return True
 		node['key'] = 'NAND'
 		return True
 	if len(children) != 1 or not isinstance(children[0].get('val'), list):
@@ -3046,7 +3070,7 @@ def _settle_list(node_list, parent_key, guaranteed):
 	while True:
 		folded = False
 		for node in node_list:
-			if _fold_not_shapes(node) or _flatten_logic_node(node):
+			if _fold_not_shapes(node, guaranteed) or _flatten_logic_node(node):
 				folded = True
 		combined = merged = False
 		if parent_key not in EXPLICIT_LOGIC_KEYS:
@@ -3359,11 +3383,15 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 						new_limit = {'key': 'limit', 'op': '=', 'val': negated, 'type': 'node'}
 						node_list[idx]['val'] = [new_limit] + empty['between'] + empty['else_children']
 						del node_list[idx + 1:empty['else_idx'] + 1]
-						# A comment inside the emptied body described *that* body ('Do nothing, the
-						# leader already matches'). The fold has just turned the pair upside down -
-						# the then-side runs the else script now - so keeping it above the new 'if'
-						# would label code that does exactly what the comment rules out. It goes with
-						# the body it described: this is the one conversion that drops a comment.
+						# Prose inside the emptied body described *that* body ('Do nothing, the leader
+						# already matches'); the fold has turned the pair upside down, so it goes with
+						# the body. A line that reads as disabled script is kept above the conditional,
+						# where it used to be - this is the one conversion that drops a comment.
+						kept = [c for c in empty['body_comments']
+							if _looks_like_script(c.get('val', ''))]
+						if kept:
+							node_list[idx:idx] = kept
+							idx += len(kept)
 						changed_any = True
 						print("Folded empty-bodied effect if/else into one if", file=sys.stderr)
 						idx += 1
@@ -3372,6 +3400,11 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 							or _body_scan_hint(empty['trigger_nodes']) == 'trigger'):
 						node_list[idx] = empty['or']
 						del node_list[idx + 1:empty['else_idx'] + 1]
+						kept = [c for c in empty['body_comments']
+							if _looks_like_script(c.get('val', ''))]
+						if kept:
+							node_list[idx:idx] = kept
+							idx += len(kept)
 						changed_any = True
 						print("Folded empty-bodied trigger if/else into an OR", file=sys.stderr)
 						idx += 1
@@ -4024,6 +4057,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 				# negates a disjunction, the 'NAND' of the same children negates the conjunction
 				# this block was meant to be.
 				node['key'] = 'NAND'
+				if WITH_VFIX:
+					# Tag the repair on the node that stays, like the '?' spelling below.
+					node['_cm_open'] = node.get('_cm_open', '') + ' # Vfix'
 				changed_any = True
 				print(f"Repaired dead NOR into NAND: {scope_name}", file=sys.stderr)
 				continue
@@ -5086,9 +5122,10 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			elif key == 'NOT':
 				children_nodes = [n for n in node['val'] if n['type'] == 'node']
 				if len(children_nodes) > 1:
-					# 'NOT = { a b }' negates the conjunction of its children, so it is a NAND;
-					# NOR would negate a disjunction instead and change the meaning.
-					node['key'] = 'NAND'
+					# 'NOT = { a b }' negates the conjunction of its children, so it is a NAND (an OR
+					# when every child is a negation itself); NOR would negate a disjunction instead
+					# and change the meaning. The helper owns both spellings.
+					_fold_not_shapes(node, guaranteed)
 					changed_any = True
 				elif len(children_nodes) == 1:
 					child = children_nodes[0]
@@ -5160,7 +5197,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 
 							print(f"Simplified NOT={{{child_key}}} by negating numerical comparison", file=sys.stderr)
 							changed_any = True
-						elif _fold_not_shapes(node):
+						elif _fold_not_shapes(node, guaranteed):
 							changed_any = True
 							key = node['key']
 						# Simplification for `NOT = { key = yes }` to `key = no`
