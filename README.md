@@ -1,6 +1,6 @@
 # Paradox Script Formatter for VS Code
 
-![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)
+![Version](https://img.shields.io/badge/version-0.7.1-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
 A robust, whitespace-aware formatter for Paradox Interactive game scripts (Stellaris, HOI4, EU4, CK3).
@@ -82,7 +82,35 @@ NOT = {
 }
 ```
 
-Only that exact shape is repaired - `exists = x` plus a block on the same scope holding a single condition - so valid idioms like `NOR = { exists = archaeological_site  has_planet_flag = y }` and blocks with several conditions stay untouched. Note it is a repair rather than a rewrite: the NOR form is dead while the scope exists, and the negated, guarded block is what the script was meant to say.
+The pair is repaired wherever it sits in the NOR: a block holding several of them is repaired pair by pair, and the conditions that are not part of a pair stay as they were - `NOR = { exists = leader  is_capital = yes  leader = { is_councilor = yes }  exists = colony }` becomes `NOR = { AND = { exists = leader  leader = { is_councilor = yes } }  is_capital = yes  exists = colony }` (`paragon_effects.txt`). With safe navigation on, the pair collapses into `leader? = { is_councilor = yes }` instead, and a NOR left holding nothing but the pair becomes the `NOT = { ... }` above. Idioms with no block on the same scope stay untouched - `NOR = { exists = archaeological_site  has_planet_flag = y }` is exactly what it says. Note it is a repair rather than a rewrite: the NOR form is dead while the scope exists, and the negated, guarded block is what the script was meant to say.
+
+**A `NOT` holding several statements is a `NOR`.** That is how the game's own script writes *none of* - and what the wiki means when it recommends `NOR` over it (a `NOT` "only accepts one statement"; with more it "will usually work, but can cause unforeseen bugs, as well as put an error in the error.log file"). The formatter writes it that way, and reads it that way *before* anything else touches the block, so a merge can never read the pair as a conjunction: `NOT = { a b }` becomes `NOR = { a b }`, and
+
+```paradox
+NOT = { is_same_species_class = FROM }
+FROM = {
+    NOT = {
+        has_valid_civic = civic_machine_terminator
+        has_valid_civic = civic_fanatic_purifiers
+    }
+}
+```
+
+becomes
+
+```paradox
+NOR = {
+    is_same_species_class = from
+    from = {
+        OR = {
+            has_valid_civic = civic_machine_terminator
+            has_valid_civic = civic_fanatic_purifiers
+        }
+    }
+}
+```
+
+The `OR` inside the `from` is the statement the file makes: *not* the same species class, and *neither* civic. The conjunction would read "not both civics", which would keep the modifier alive for a `from` holding exactly one of the two. A negation the formatter builds *itself* - the limit of an emptied `if`/`else`, a `break` guard it flips - negates a conjunction and is therefore written `NAND`, never `NOT`, so the two readings can never be confused.
 
 **Before:**
 ```paradox
@@ -297,17 +325,17 @@ Requires **VS Code 1.86 or newer** - the format-on-paste switch uses the documen
 
 You can install the packaged extension directly using the `.vsix` file.
 
-1.  **Download** the `paradox-script-formatter-0.7.0.vsix` file.
+1.  **Download** the `paradox-script-formatter-0.7.1.vsix` file.
 2.  Open **VS Code**.
 3.  Go to the **Extensions View** (`Ctrl+Shift+X`).
 4.  Click the **three dots icon (...)** at the top-right of the Extensions menu.
 5.  Select **"Install from VSIX..."**.
-6.  Locate and select the `paradox-script-formatter-0.7.0.vsix` file.
+6.  Locate and select the `paradox-script-formatter-0.7.1.vsix` file.
 
 Alternatively, you can install it via the command line:
 
 ```bash
-code --install-extension paradox-script-formatter-0.7.0.vsix
+code --install-extension paradox-script-formatter-0.7.1.vsix
 ```
 
 ### Supported File Types
