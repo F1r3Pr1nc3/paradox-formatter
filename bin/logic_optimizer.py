@@ -891,6 +891,21 @@ def _negated_node(node):
 	return {'key': 'NOT', 'op': '=', 'val': [node], 'type': 'node'}
 
 
+def _not_node(children):
+	"""A negation of 'children', spelled in the shape that says it.
+
+	One child is a 'NOT' ('not(A)'); several are a 'NAND', because a block of conditions is
+	implicitly AND'd, so negating it negates the conjunction - which is exactly what 'NAND'
+	reads. The tool only ever writes a multi-child statement here, never through 'NOT': an
+	author's multi-child 'NOT' means 'none of' and is spelled 'NOR' ('_fold_not_shapes'), so
+	a 'NOT' with several children created by the tool would be read back as the opposite
+	statement on the next pass. A negation the tool creates is unambiguous and says 'NAND'.
+	"""
+	node_children = [c for c in children if c.get('type') == 'node']
+	return {'key': 'NOT' if len(node_children) == 1 else 'NAND', 'op': '=',
+		'val': children, 'type': 'node'}
+
+
 def _negated_conjuncts(nor_node):
 	"""The negated children of a NOR node: 'NOR = { a b }' read as 'not a and not b'."""
 	return [_negated_node(c) for c in nor_node.get('val', []) if c.get('type') == 'node']
@@ -1265,13 +1280,20 @@ def _limits_are_negations(a, b):
 		return False
 	if len(a) == 1 and len(b) == 1:
 		return _is_negation(a[0], b[0])
-	# Multi-condition limit (implicit AND): one side must be a single NOT wrapping the
-	# whole of the other side ('NOT = { A B }' is the opposite of 'A AND B').
+	# Multi-condition limit (implicit AND): one side must be a single block negating the whole
+	# of the other side. That is 'NAND = { A B }', the negation of 'A AND B'. A 'NOT' states
+	# the negation of a single statement only - with several children it says 'none of them'
+	# (the NOR spelling, see '_fold_not_shapes'), which is not the opposite of the conjunction.
 	def _not_wraps(wrapper, target):
-		if len(wrapper) == 1 and wrapper[0].get('key') == 'NOT' and isinstance(wrapper[0].get('val'), list):
-			inner = [n for n in wrapper[0]['val'] if n.get('type') == 'node']
-			return len(inner) == len(target) and all(nodes_are_equal(x, y) for x, y in zip(inner, target))
-		return False
+		if len(wrapper) != 1 or not isinstance(wrapper[0].get('val'), list):
+			return False
+		key = wrapper[0].get('key')
+		if key not in ('NOT', 'NAND'):
+			return False
+		inner = [n for n in wrapper[0]['val'] if n.get('type') == 'node']
+		if not (len(inner) == len(target) and all(nodes_are_equal(x, y) for x, y in zip(inner, target))):
+			return False
+		return key == 'NAND' or len(target) == 1
 	return _not_wraps(a, b) or _not_wraps(b, a)
 
 def _is_safe_nav_key(key):
@@ -1370,13 +1392,20 @@ def _get_positive_form(node, guaranteed_scopes=None):
 
 
 def _positive_form_of(node, guaranteed_scopes=None):
-	# Positive form of NOT {A B} is just [A, B]: a NOT's children are implicitly AND'd, so handing
-	# them out as a list keeps 'not(E and C)' intact as long as the caller ANDs that list again -
-	# which the NOR/NAND merges and the double-negation cancel all do. A '?' child is fine: it
-	# already means 'exists and C', so the NAND child 'X? = { C }' means 'E and C' - exactly what
-	# the NOT negates. (Negating a '?' block *into* the block is the thing that must never happen;
-	# that lives in the NOT handling, guarded by _is_safe_nav_key.)
+	# Positive form of NOT { A } is [A], and of a multi-child NOT it is the OR of the children:
+	# 'NOT = { a b }' says 'none of them', which is the NOR statement (a NOT takes one
+	# statement - see the wiki note quoted in '_fold_not_shapes'), so its positive form is
+	# 'a OR b'. Handing out the children as a list would read the block as 'not(a and b)' -
+	# the opposite statement - and a merge then writes 'X = { a b }' where the file said
+	# 'none of', dropping the 'exactly one of them' case ('00_opinion_modifiers.txt',
+	# 'triggered_opinion_xenophilia'). A '?' child is fine either way: it already means
+	# 'exists and C', so the NAND child 'X? = { C }' means 'E and C' - exactly what a single
+	# child NOT negates. (Negating a '?' block *into* the block is the thing that must never
+	# happen; that lives in the NOT handling, guarded by _is_safe_nav_key.)
 	if node.get('key') == 'NOT':
+		children = [c for c in node.get('val', []) if c.get('type') == 'node']
+		if len(children) > 1:
+			return [{'key': 'OR', 'op': '=', 'val': node.get('val', []), 'type': 'node'}]
 		return node.get('val', [])
 	# Positive form of NOR {A B} is OR {A B}
 	if node.get('key') == 'NOR':
@@ -2819,10 +2848,14 @@ def _fold_not_shapes(node, guaranteed=None):
 	'NOR = { x y }' is 'NOT = { OR = { x y } }', 'NAND' is the same over an 'AND', and
 	'NOT = { NOT = { x y } }' is the plain 'AND'. The inner block is spliced into the outer one,
 	which takes its spelling, so every fold removes exactly one wrapper node - calling this until
-	it stops changing anything is safe. A 'NOT' holding several conditions negates the
-	conjunction of them, which is the 'NAND' spelling, not the 'NOR' one - unless every child is
-	a negation itself, where the double negation cancels and the result is the 'OR' of their
-	positive forms ('NOT = { a = no  b = no }' is 'a = yes OR b = yes').
+	it stops changing anything is safe. A 'NOT' holding several conditions is how the script
+	writes 'none of them', which is the 'NOR' spelling: the wiki lists NOT as taking one
+	statement ("if you use more than one, it will usually work, but can cause unforeseen bugs,
+	as well as put an error in the error.log file") and spells the same statement 'NOR = { x y }'
+	- "true if none of the conditional statements inside the block evaluate to true". Reading it
+	as 'not(all of them)' - the 'NAND' spelling - is the opposite statement and drops conditions
+	('paragon_effects.txt' lost 'a leader exists but has another class'). Where the tool negates
+	a conjunction itself the answer is unambiguous and it writes 'NAND' explicitly ('_not_node').
 
 	The walk in 'optimize_node_list' meets each node once, and a rule that creates a NOT late in
 	that walk (a 'NOR' with a single child becomes one, a scope fold wraps a leaf) is therefore
@@ -2833,22 +2866,7 @@ def _fold_not_shapes(node, guaranteed=None):
 		return False
 	children = [child for child in node['val'] if child.get('type') == 'node']
 	if len(children) > 1:
-		# A NOT's children are AND'd (see '_positive_form_of'), so 'NOT = { a b }' is
-		# 'NAND = { a b }'. Spelling it NOR reads 'not(a or b)' and drops conditions: on
-		# paragon_effects.txt a limit of 'exists = leader' + 'leader = { .. }' lost the
-		# 'a leader exists but has another class' case instead of negating the pair.
-		# With every child a negation the AND of them negates into a disjunction instead -
-		# the double negation cancels - which is exactly what the OR spelling says.
-		if all(_is_negation_node(child) for child in children):
-			positive = []
-			for child in children:
-				positive.extend(_get_positive_form(child, guaranteed))
-			if any(entry.get('type') == 'node' for entry in positive):
-				node['key'] = 'OR'
-				node['val'] = [c for c in node['val'] if c.get('type') == 'comment'] + positive
-				print("Turned a negated conjunction of negations into an OR", file=sys.stderr)
-				return True
-		node['key'] = 'NAND'
+		node['key'] = 'NOR'
 		return True
 	if len(children) != 1 or not isinstance(children[0].get('val'), list):
 		return False
@@ -3466,8 +3484,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 							if positive:
 								negated = limit_comments + positive
 						if negated is None:
-							negated = limit_comments + [{'key': 'NOT', 'op': '=',
-								'val': limit_nodes, 'type': 'node'}]
+							# Several limit conditions are AND'd, so their negation is the 'NAND'
+							# spelling - never a 'NOT', which reads as 'none of them'.
+							negated = limit_comments + [_not_node(limit_nodes)]
 						new_limit = {'key': 'limit', 'op': '=', 'val': negated, 'type': 'node'}
 						node_list[idx]['val'] = [new_limit] + empty['between'] + empty['else_children']
 						del node_list[idx + 1:empty['else_idx'] + 1]
@@ -3990,7 +4009,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 						print("WARNING: script after the else of a 'break' guard - moving it into the inverted if", file=sys.stderr)
 					moved = list(else_node['val']) + list(node_list[k + 1:])
 					_attach_comments(cond, else_node)
-					limit_node['val'] = [{'key': 'NOT', 'op': '=', 'val': list(limit_node.get('val', [])), 'type': 'node'}]
+					# 'break' guard with an empty body: the limit is negated as a whole, and a
+					# multi-condition limit is a conjunction, so '_not_node' spells it 'NAND'.
+					limit_node['val'] = [_not_node(list(limit_node.get('val', [])))]
 					_remove_trailing_break(cond)
 					cond['val'] = list(cond.get('val', [])) + moved
 					cond.pop('_fp', None)
@@ -4060,7 +4081,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 					if c.get('type') == 'node' and c is not limit_node and c.get('key') != 'break']
 			if not body_nodes:
 				# only the 'break' was there: negate the condition and keep the rest in the body
-				limit_node['val'] = [{'key': 'NOT', 'op': '=', 'val': list(limit_node.get('val', [])), 'type': 'node'}]
+				limit_node['val'] = [_not_node(list(limit_node.get('val', [])))]
 				_remove_trailing_break(cond)
 				cond['val'] = list(cond.get('val', [])) + list(rest)
 				cond.pop('_fp', None)
@@ -4376,7 +4397,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 				if safe_nav_idx != -1:
 					# Reuse the NOT node as the 'x?' node, so the siblings between the guard
 					# and the block keep their position. Its inner NOT moves one level in.
-					outer_not = {'key': 'NOT', 'op': '=', 'val': safe_nav_block.get('val', []), 'type': 'node'}
+					outer_not = _not_node(safe_nav_block.get('val', []))
 					for meta in ('_cm_inline', '_cm_open', '_cm_close'):
 						if meta in safe_nav_block:
 							outer_not[meta] = safe_nav_block.pop(meta)
@@ -5161,9 +5182,10 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			elif key == 'NOT':
 				children_nodes = [n for n in node['val'] if n['type'] == 'node']
 				if len(children_nodes) > 1:
-					# 'NOT = { a b }' negates the conjunction of its children, so it is a NAND (an OR
-					# when every child is a negation itself); NOR would negate a disjunction instead
-					# and change the meaning. The helper owns both spellings.
+					# 'NOT = { a b }' is how the script writes 'none of them', so it takes the
+					# NOR spelling - '_fold_not_shapes' owns it. A conjunction the tool negates is
+					# written as 'NAND' at the point it is created ('_not_node'), so no such
+					# statement ever reaches this branch.
 					_fold_not_shapes(node, guaranteed)
 					changed_any = True
 				elif len(children_nodes) == 1:
@@ -5551,7 +5573,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 													continue
 												mod_triggers.append(mc)
 
-											not_block = {'key': 'NOT', 'op': '=', 'val': mod_triggers, 'type': 'node'}
+											# The modifier's triggers are AND'd, so negating them all is
+											# the 'NAND' spelling ('_not_node').
+											not_block = _not_node(mod_triggers)
 											limit_block = {'key': 'limit', 'op': '=', 'val': [not_block], 'type': 'node'}
 
 											random_block = {'key': 'random', 'op': '=', 'val': new_random_content, 'type': 'node'}
