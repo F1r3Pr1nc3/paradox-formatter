@@ -196,33 +196,6 @@ GUARD_INHERIT_BLOCKED = ('OR', 'NOR', 'NOT', 'NAND', 'calc_true_if')
 GUARD_FOLD_NEGATED_AND = ('NOT', 'NAND')
 
 
-# Trigger keys whose value is one of an enumeration *for the scope it is asked in*: a country has
-# one type, one origin, one government and one authority, a planet one class and one owner, a
-# species one class. Two tests of such a key with different values can never both hold, so
-# 'NAND = { is_country_type = fallen_empire  is_country_type = awakened_fallen_empire }' is
-# 'not(false)' - always true, a block that says nothing. The only statement its author can have
-# meant is 'neither', which is the NOR ('00_food_budget.txt' writes the pair that way, and
-# '00_alloys_budget.txt' as a 'NOT = { .. }' the fold now spells NOR) - see '_repair_dead_nands'.
-# Keys that hold several values at once are deliberately absent: a country can carry two
-# technologies, two flags, two modifiers, two civics, and 'exists = A' and 'exists = B' can both
-# hold. The 104 NAND blocks over such keys in the 4.4.6 tree are all meaningful 'not both'.
-SINGLE_VALUED_TRIGGER_KEYS = frozenset((
-	'is_country_type', 'has_origin', 'has_government', 'has_authority', 'is_species_class',
-	'is_planet_class', 'is_star_class', 'has_designation', 'is_owned_by', 'is_controlled_by',
-))
-
-# Civics an empire can hold only one of: the gestalt personalities and the individualist "sole"
-# civics. The game declares most of these pairs itself, in
-# 'possible = { civics = { NOR = { value = .. } } }' - 134 civics carry such a list in 4.4.6, and
-# 'civic_machine_terminator' names 'civic_fanatic_purifiers' among them. They are kept here so the
-# formatter needs no game files. Only two values *out of this set* exclude each other; any other
-# civic pair may coexist, which is why 'has_valid_civic' is not a single-valued key.
-EXCLUSIVE_CIVICS = frozenset((
-	'civic_machine_terminator', 'civic_machine_servitor', 'civic_machine_assimilator',
-	'civic_hive_devouring_swarm', 'civic_fanatic_purifiers',
-))
-
-
 def _guard_fold_allowed(parent_key):
 	"""May a guard and its scope block be folded into one '?' node in a list under 'parent_key'?
 
@@ -929,13 +902,8 @@ def _not_node(children):
 	statement on the next pass. A negation the tool creates is unambiguous and says 'NAND'.
 	"""
 	node_children = [c for c in children if c.get('type') == 'node']
-	node = {'key': 'NOT' if len(node_children) == 1 else 'NAND', 'op': '=',
+	return {'key': 'NOT' if len(node_children) == 1 else 'NAND', 'op': '=',
 		'val': children, 'type': 'node'}
-	if node['key'] == 'NAND':
-		# 'It was written by this tool, not by the file': the dead-NAND repair only takes the
-		# leftovers of an older spelling ('_repair_dead_nands').
-		node['_made'] = True
-	return node
 
 
 def _negated_conjuncts(nor_node):
@@ -3343,72 +3311,6 @@ def _repair_dead_nor_scopes(node_list):
 		idx += 1
 	return changed
 
-def _exclusive_pair(children):
-	"""The two children that can never both hold, or None.
-
-	Incompatible means: both test the same single-valued key with different values
-	('is_country_type = fallen_empire' beside '= awakened_fallen_empire'), or both name a civic an
-	empire can hold only one of ('civic_machine_terminator' beside 'civic_fanatic_purifiers').
-	Only plain leaves are compared - a block child is a statement about another scope, and the
-	game says nothing here about those.
-	"""
-	by_key = {}
-	for child in children:
-		if child.get('type') != 'node' or isinstance(child.get('val'), list):
-			continue
-		key = str(child.get('key', ''))
-		value = str(child.get('val'))
-		if key in SINGLE_VALUED_TRIGGER_KEYS:
-			by_key.setdefault(key, {})[value] = child
-		elif key == 'has_valid_civic' and value in EXCLUSIVE_CIVICS:
-			by_key.setdefault(key, {})[value] = child
-	for key, values in by_key.items():
-		if len(values) > 1:
-			return key, sorted(values)
-	return None
-
-
-def _repair_dead_nands(node_list):
-	"""Rewrite a 'NAND' that can never be false into the 'NOR' its author must have meant.
-
-	Returns True when a node was rewritten. 'not(A and B)' over conditions that cannot both hold
-	is 'not(false)', i.e. always true: the block states nothing, and what its author meant is
-	'neither' - the NOR. It is the same repair as the dead NOR one, from the other side: an older
-	build re-spelled every multi-child statement as a NAND, and a NAND over an exclusive pair is
-	what that pass left behind ('00_opinion_modifiers.txt' kept
-	'NAND = { has_valid_civic = civic_machine_terminator  has_valid_civic =
-	civic_fanatic_purifiers }' where the reviewed file has the NOR, so the modifier fired for an
-	empire holding exactly one of the two).
-
-	Only an exclusive pair proves the NAND dead; every other multi-child NAND is a real statement
-	('not both technologies', 'not both flags') and is left alone. A NAND this tool wrote itself is
-	never touched: '_not_node' marks its nodes, and the negation of a conjunction the tool builds
-	is not a leftover - it is the statement the fold means.
-	"""
-	if _ACTIVE_SAFE_NAV not in ('fold', 'revert', 'ignore'):
-		return False
-	changed = False
-	for node in node_list:
-		if node.get('type') != 'node' or str(node.get('key', '')) != 'NAND':
-			continue
-		if node.get('_made'):
-			continue
-		children = [c for c in node.get('val') or [] if c.get('type') == 'node']
-		if len(children) < 2:
-			continue
-		pair = _exclusive_pair(children)
-		if pair is None:
-			continue
-		key, values = pair
-		node['key'] = 'NOR'
-		node.pop('_fp', None)
-		if WITH_VFIX:
-			node['_cm_open'] = node.get('_cm_open', '') + ' # Vfix'
-		changed = True
-		print(f"Repaired dead NAND: {key} can only be one of {', '.join(values)}", file=sys.stderr)
-	return changed
-
-
 def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, guaranteed_scopes=None, if_implication_context=None, break_is_local=True):
 	changed_any = False
 	# Inside an 'allow'-like trigger block a conditional is rewritten as an OR implication.
@@ -3434,11 +3336,6 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# negates a limit by taking its node's positive form, and for a NOR that turns the whole
 	# condition into an OR, which loses every child ('paragon_effects.txt').
 	if _repair_dead_nor_scopes(node_list):
-		changed_any = True
-
-	# A NAND over conditions that cannot both hold is always true, so it is dead weight and the
-	# statement its author meant is the NOR - see '_repair_dead_nands'.
-	if _repair_dead_nands(node_list):
 		changed_any = True
 
 	# Hoist contents of AND blocks if they are directly inside an implicit AND block.
