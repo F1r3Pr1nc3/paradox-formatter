@@ -6223,16 +6223,17 @@ def _root_comment_run(block_list):
 		run = []
 	return in_run
 
-def block_to_string(block_list, leading_blank=False):
+def block_to_string(block_list):
 	"""Add empty line before ROOT nodes.
 
 	A file never opens with real script: the first sign is an empty line or a comment. So the output
-	starts with an empty line whenever the first item is not a comment - and a file that already had
-	one (before a comment, say) keeps it; 'leading_blank' carries that in, because the parser drops
-	blank lines and the renderer cannot see them. It is never doubled, and an empty file stays empty.
+	starts with an empty line whenever the first item is script. A file that opens with a comment
+	does not: the comment is the first sign itself, so no empty line is written above it - not the
+	one the file may have had in front of the comment and not a second one. It is never doubled, and
+	an empty file stays empty.
 	"""
 	lines = []
-	if block_list and (leading_blank or block_list[0].get('type') != 'comment'):
+	if block_list and block_list[0].get('type') != 'comment':
 		lines.append("")
 	prev_was_header = False
 	prev_was_comment = False
@@ -6306,10 +6307,6 @@ def process_text(content):
 		content = content.replace('\r\n', '\n')
 		tokens = tokenize(content)
 		tree = parse(tokens, content)
-		# Did the file open with an empty line? The parser drops blank lines, so the renderer cannot
-		# see it. A file that opens with script gets one anyway (that is the rule), but one that
-		# opens with a comment keeps the empty line it had in front of it.
-		leading_blank = bool(tokens) and tokens[0].get('line', 1) > 1
 
 		_ACTIVE_SAFE_NAV = _resolve_safe_navigation_mode(tree)
 		_ACTIVE_XOR_FORM = _resolve_xor_form(tree)
@@ -6331,7 +6328,7 @@ def process_text(content):
 		_clear_fingerprints(optimized_tree)
 
 		# Always re-generate the string to apply formatting changes.
-		new_content = block_to_string(optimized_tree, leading_blank)
+		new_content = block_to_string(optimized_tree)
 		if new_content and not new_content.endswith('\n'):
 			new_content += '\n'
 
@@ -6344,12 +6341,20 @@ def process_text(content):
 		if new_content.strip() != original_content.strip():
 			return new_content, True
 
-		# The empty first line is part of the rule, so adding it counts as a change even when the
-		# rest of the file is already formatted - otherwise this shortcut would hand back the
-		# original and the line would only appear in files that needed another rewrite anyway. Only
-		# the line is added: the rest (line endings, trailing whitespace) stays exactly as written.
-		if new_content[:1] == '\n' and original_content.replace('\r\n', '\n')[:1] != '\n':
+		# The empty first line is part of the rule, in both directions: a file that opens with
+		# script gets one, a file that opens with a comment does not. Adding it counts as a change
+		# even when the rest of the file is already formatted (otherwise this shortcut would hand
+		# back the original and the line would only appear in files that needed another rewrite
+		# anyway), and so does dropping it. Only that line moves: the rest (line endings, trailing
+		# whitespace) stays exactly as written.
+		stripped_original = original_content.replace('\r\n', '\n')
+		if new_content[:1] == '\n' and stripped_original[:1] != '\n':
 			return '\n' + original_content, True
+		if new_content[:1] != '\n' and stripped_original[:1] == '\n':
+			trimmed = original_content
+			while trimmed[:2] == '\r\n' or trimmed[:1] == '\n':
+				trimmed = trimmed[2:] if trimmed[:2] == '\r\n' else trimmed[1:]
+			return trimmed, True
 
 		return original_content, False
 	except Exception as e:
