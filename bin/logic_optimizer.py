@@ -4801,8 +4801,11 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 								break
 
 						other_children = [c for c in children_nodes if c not in [count_comparison_node, limit_node]]
-						# limit node is required
-						if limit_node and not other_children:
+						# The 'limit' may be missing ('count_X = { count > 0 }'): that is the plain 'at least one',
+						# which is the empty iterator 'any_X = { }' - vanilla never writes one, so the conversion
+						# is off unless '--any-triggers' asks for it. A count block with anything else beside the
+						# comparison (an 'amount', a second condition) has no 'any_' spelling and stays.
+						if not other_children:
 							any_key = 'any_' + key[6:]
 							comments_from_count_block = [c for c in children if c['type'] == 'comment']
 							limit_val = limit_node.get('val') if limit_node else []
@@ -6464,6 +6467,10 @@ if __name__ == "__main__":
 					help="Report lines whose indentation does not match their block depth (stderr, and in the JSON as indent_issues)")
 	parser.add_argument("--source-name", default="",
 					help="Name printed in front of a hint, e.g. the file being formatted (the extension passes its relative path)")
+	parser.add_argument("--any-triggers", action="store_true",
+		help="Rewrite count_X = { count > 0 ... } into the any_X spelling (the same statement: at least one); count_X = { count = 0 } becomes NOT = { any_X = ... }")
+	parser.add_argument("--count-triggers", action="store_true",
+		help="Rewrite any_X = { ... } into count_X = { count >= 1  limit = { ... } }")
 	parser.add_argument("--with-vfix", action="store_true",
 					help="(dev) tag a repair of broken syntax with an inline '# Vfix' comment, e.g. 'NOT = { # Vfix ...' - for hand-checking a file, not for the extension")
 	args, unknown = parser.parse_known_args()
@@ -6474,6 +6481,12 @@ if __name__ == "__main__":
 	# be located without searching the whole file for the condition.
 	SOURCE_NAME = args.source_name or ''
 	WITH_VFIX = args.with_vfix
+	# 'any_' and 'count_' are two spellings of the same quantifier; the default here keeps what the
+	# file wrote (both off). The extension passes one of the flags when its setting asks for it.
+	if args.any_triggers and not args.count_triggers:
+		USE_ANY_TRIGGERS = True
+	elif args.count_triggers and not args.any_triggers:
+		USE_COUNT_TRIGGERS = True
 	# The conditional rewrites are ON by default here: the script is also imported as a library by
 	# other tools (mod-updater4.4.py and the like), and the VS Code extension - the one place they
 	# default to off - says so explicitly with '--no-conditional-conversions'.

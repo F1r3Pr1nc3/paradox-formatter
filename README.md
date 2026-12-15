@@ -185,6 +185,15 @@ limit = {
 }
 ```
 
+**`any_X` and `count_X` are two spellings of one quantifier**, and the formatter leaves whichever the file uses unless you ask for the other one - `paradox-formatter.quantifierStyle`, `"keep"` by default:
+
+| setting | what changes |
+|---|---|
+| `"any"` | `count_X = { count > 0 }` ? `any_X = { }` ? `count_X = { count > 0  limit = { C } }` ? `any_X = { C }` ? `count_X = { count = 0 }` ? `NOT = { any_X = { } }` |
+| `"count"` | `any_X = { C }` ? `count_X = { count >= 1  limit = { C } }` |
+
+`count > 0`, `count >= 1` and `count != 0` are the positive forms, `count < 1`, `count <= 0` and `count = 0` the negative ones; a count with anything else in the block (`count = 2`, an `amount`) has no `any_` spelling and stays, and so do the triggers on the non-convertible list (`count_deposits`, `count_species`, ...). `any_X = { }` is an empty iterator - vanilla never writes one, it is just what "at least one exists" looks like in that spelling.
+
 ### 5\. Conditional Conversions (optional, beta, off by default)
 
 The conditional rewrites described in [section 4](#4-advanced-logic-optimization-nand) are behind settings of their own, because they change how a script *reads*, not just how it is formatted. The rewrites themselves come with `paradox-formatter.conditionalConversions`; the `exactly one` fold has a second switch, `paradox-formatter.calcTrueIfConversions`, because it is the one rewrite that *creates* a counted trigger instead of re-spelling conditionals that are already there:
@@ -374,6 +383,9 @@ To ensure this formatter is used automatically when you save a file, you need to
 
     // Optional: how a fully written out `exactly one of {A, B}` is spelled (BETA, see section 5)
     "paradox-formatter.xorForm": "calc_true_if",
+
+    // Optional: which spelling a quantifier gets - "keep" (default), "any" or "count" (see section 4)
+    "paradox-formatter.quantifierStyle": "keep",
 
     // Recommended: Set preferred indentation style (if not using .editorconfig)
     "editor.insertSpaces": false, // Use tabs

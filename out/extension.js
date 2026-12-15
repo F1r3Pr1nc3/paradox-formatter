@@ -93,6 +93,15 @@ function formatWithPythonBridge(text, forceCompact, sourceName) {
 		// default; 'auto' mirrors the file's own style and 'or_nand' works in any version.
 		args.push('--xor-form', String(config.get('xorForm') || 'calc_true_if'));
 
+		// 'any_X' and 'count_X = { count > 0 ... }' are the same statement; 'keep' writes neither
+		// flag, so the script leaves whichever spelling the file uses.
+		const quantifierStyle = String(config.get('quantifierStyle') || 'keep');
+		if (quantifierStyle === 'any') {
+			args.push('--any-triggers');
+		} else if (quantifierStyle === 'count') {
+			args.push('--count-triggers');
+		}
+
 		// Lets a hint name the file it came from instead of leaving the author to search for it.
 		if (sourceName) {
 			args.push('--source-name', sourceName);

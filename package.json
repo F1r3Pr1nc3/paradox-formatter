@@ -92,6 +92,21 @@
                     ],
                     "default": "calc_true_if",
                     "description": "BETA - how the 'exactly one of {A, B}' pattern ('OR = { AND = { not A B } AND = { A not B } }') is written. Only used when 'paradox-formatter.calcTrueIfConversions' is on."
+                },
+                "paradox-formatter.quantifierStyle": {
+                    "type": "string",
+                    "enum": [
+                        "keep",
+                        "any",
+                        "count"
+                    ],
+                    "enumDescriptions": [
+                        "Leave 'any_*' and 'count_*' as the file writes them.",
+                        "Write 'count_X = { count > 0 ... }' as 'any_X = { ... }' (and 'count = 0' as 'NOT = { any_X = { ... } }').",
+                        "Write 'any_X = { ... }' as 'count_X = { count >= 1  limit = { ... } }'."
+                    ],
+                    "default": "keep",
+                    "description": "The two spellings of the same quantifier. 'any_X = { C }' and 'count_X = { count > 0  limit = { C } }' say the same thing, as do 'count_X = { count > 0 }' and 'any_X = { }' (at least one exists); this picks which one the formatter writes."
                 }
             }
         },
