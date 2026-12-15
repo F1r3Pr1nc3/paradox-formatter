@@ -577,12 +577,28 @@ class ParadoxDocumentFormatter {
 		return this.formatRange(document, range, options);
 	}
 
+	// The text being pasted. It arrives in the data transfer, not in the document: 'ranges' are the
+	// ranges the paste replaces, so 'document.getText(range)' holds the text about to be replaced
+	// (empty for a cursor) and not what was copied. The document text stays as a fallback for
+	// callers that hand the pasted lines over that way.
+	pastedText(document, range, dataTransfer) {
+		try {
+			const item = dataTransfer && typeof dataTransfer.get === 'function' ? dataTransfer.get('text/plain') : null;
+			if (item && typeof item.value === 'string') {
+				return item.value;
+			}
+		} catch (err) {
+			// fall back to the document text below
+		}
+		return document.getText(range);
+	}
+
 	// 'Format on paste', owned by the extension. The range provider cannot tell a paste from
 	// 'Format Selection', so this provider is the signal: it runs for every paste in the language,
 	// notes the pasted lines, and - when 'paradox-formatter.formatOnPaste' is on - returns the
 	// formatted text as the paste edit. With the switch off it returns no edit, and the note it
 	// took suppresses the editor's own paste formatting (see takePasteFormatRequest).
-	async provideDocumentPasteEdits(document, ranges) {
+	async provideDocumentPasteEdits(document, ranges, dataTransfer) {
 		try {
 			if (!document || !document.uri || !Array.isArray(ranges) || !ranges.length) {
 				return undefined;
@@ -598,7 +614,7 @@ class ParadoxDocumentFormatter {
 				return undefined;
 			}
 			const range = ranges[0];
-			const fragment = document.getText(range);
+			const fragment = this.pastedText(document, range, dataTransfer);
 			if (!fragment || !fragment.trim()) {
 				return undefined;
 			}
@@ -700,9 +716,14 @@ function activate(ctx) {
 	const canOwnPaste = typeof vscode.languages.registerDocumentPasteEditProvider === 'function'
 		&& typeof vscode.DocumentPasteEdit === 'function'
 		&& !!pasteKinds && !!pasteKinds.Text;
+	// 'pasteMimeTypes' is not optional in practice: VS Code keeps a provider only when
+	// 'provider.pasteMimeTypes.some(type => matches(type, clipboardTypes))' holds, and an empty list
+	// matches nothing - a provider registered without it is never called at all. The switch then does
+	// nothing and 'editor.formatOnPaste' formats every paste behind its back (0.7.1 shipped that).
 	if (canOwnPaste) {
 		ctx.subscriptions.push(vscode.languages.registerDocumentPasteEditProvider(selector, {
-			provideDocumentPasteEdits: (document, ranges) => formatter.provideDocumentPasteEdits(document, ranges),
-		}, { providedPasteEditKinds: [pasteKinds.Text] }));
+			provideDocumentPasteEdits: (document, ranges, dataTransfer) =>
+				formatter.provideDocumentPasteEdits(document, ranges, dataTransfer),
+		}, { providedPasteEditKinds: [pasteKinds.Text], pasteMimeTypes: ['text/plain'] }));
 	}
 }
