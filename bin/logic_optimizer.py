@@ -2846,7 +2846,9 @@ def _fold_not_shapes(node, guaranteed=None):
 	"""Spell a 'NOT' block as the shape it means, or False when it is already that shape.
 
 	'NOR = { x y }' is 'NOT = { OR = { x y } }', 'NAND' is the same over an 'AND', and
-	'NOT = { NOT = { x y } }' is the plain 'AND'. The inner block is spliced into the outer one,
+	'NOT = { NOT = { x y } }' is the plain 'AND' - and the double negation cancels the other way as
+	well: 'NOT = { NAND = { x y } }' is 'AND = { x y }' and 'NOT = { NOR = { x y } }' is
+	'OR = { x y }'. The inner block is spliced into the outer one,
 	which takes its spelling, so every fold removes exactly one wrapper node - calling this until
 	it stops changing anything is safe. A 'NOT' holding several conditions is how the script
 	writes 'none of them', which is the 'NOR' spelling: the wiki lists NOT as taking one
@@ -2871,7 +2873,7 @@ def _fold_not_shapes(node, guaranteed=None):
 	if len(children) != 1 or not isinstance(children[0].get('val'), list):
 		return False
 	child = children[0]
-	spelling = {'OR': 'NOR', 'AND': 'NAND', 'NOT': 'AND'}.get(child.get('key'))
+	spelling = {'OR': 'NOR', 'AND': 'NAND', 'NOT': 'AND', 'NAND': 'AND', 'NOR': 'OR'}.get(child.get('key'))
 	if not spelling:
 		return False
 	node['key'] = spelling
@@ -2887,9 +2889,55 @@ def _fold_not_shapes(node, guaranteed=None):
 			node['_cm_open'] = node.get('_cm_open', '') + child['_cm_open']
 		if '_cm_close' in child: node['_cm_close'] = child['_cm_close']
 		if '_cm_inline' in child: node['_cm_inline'] = child['_cm_inline']
-	print({"NOR": "Created NOR from NOT-OR", "NAND": "Created NAND from NOT-AND",
-		"AND": "Removed double negation NOT-NOT"}[spelling], file=sys.stderr)
+	print({'OR': "Removed double negation NOT-NOR", 'AND': "Removed double negation NOT-NAND",
+		'NOT': "Removed double negation NOT-NOT",
+		'NOR': "Created NOR from NOT-OR", 'NAND': "Created NAND from NOT-AND"}[child.get('key')], file=sys.stderr)
 	return True
+
+def _fold_nand_of_negations(node):
+	"""Cancel the double negation of a 'NAND' holding a 'NAND'.
+
+	'NAND = { NAND = { A B }  X }' reads 'not(not(A and B) and X)', i.e. '(A and B) or not X'. Spelled
+	as a NAND the negation sits inside the block that negates it a second time - a double negation the
+	reader has to undo, and the shape the trigger implication leaves behind when the negated limit
+	turns into a NAND ('if = { limit = L body }' is 'OR = { NOT = { L } body }'): the last vanilla
+	report of it was 'NAND = { NAND = { is_robotic = yes  from = { has_policy_flag = robots_outlawed } }
+	from = { has_origin = origin_broken_shackles } }'. As the OR each negation cancels once: a child
+	that already is a negation contributes its positive form, every other child its 'NOT = { .. }'.
+
+	It fires on a NAND inside a NAND and on nothing else: 'NAND = { a  b = no }' is how the script
+	writes 'not both' and has no double negation to undo, a 'NOT = { x }' child is the same one
+	negation the NAND already carries, and a scope-wrapped negation keeps the existence check that
+	pushing the NOT out would drop. What the nested NAND cancels is the double negation: its own
+	positive form takes its place, the other children get their 'NOT'.
+	"""
+	if node.get('type') != 'node' or str(node.get('key')) != 'NAND' or not isinstance(node.get('val'), list):
+		return False
+	children = [child for child in node['val'] if child.get('type') == 'node']
+	if len(children) < 2:
+		return False
+	nested = [child for child in children
+		if str(child.get('key')) == 'NAND' and isinstance(child.get('val'), list)]
+	if not nested:
+		return False
+	new_children = []
+	for item in node['val']:
+		if item.get('type') != 'node':
+			new_children.append(item)
+			continue
+		if not _is_negation_node(item):
+			new_children.append({'key': 'NOT', 'op': '=', 'val': [item], 'type': 'node'})
+			continue
+		positive = _get_positive_form(item)
+		if not positive:
+			return False
+		new_children.extend(positive)
+	node['key'] = 'OR'
+	node['val'] = new_children
+	node.pop('_fp', None)
+	print("Resolved a NAND holding a negation into an OR", file=sys.stderr)
+	return True
+
 
 def _combine_negations(node_list, parent_key, guaranteed):
 	"""Merge every run of neighbouring negations in this list into one NOR/NAND block.
@@ -3097,7 +3145,7 @@ def _settle_list(node_list, parent_key, guaranteed):
 	while True:
 		folded = False
 		for node in node_list:
-			if _fold_not_shapes(node, guaranteed) or _flatten_logic_node(node):
+			if _fold_not_shapes(node, guaranteed) or _fold_nand_of_negations(node) or _flatten_logic_node(node):
 				folded = True
 		combined = merged = False
 		if parent_key not in EXPLICIT_LOGIC_KEYS:
@@ -5416,7 +5464,10 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 						# Without safe navigation the pair has no shorter spelling that keeps the guard's
 						# negation, so the NAND stays exactly as it is - and the OR form of the same pair
 						# folds back into it (see '_or_negation_scope_fold').
-				if not expanded and len(children_nodes) == 1:
+				if not expanded and _fold_nand_of_negations(node):
+					changed_any = True
+					key = node['key']
+				elif not expanded and len(children_nodes) == 1:
 					node['key'] = 'NOT'
 					changed_any = True
 					key = 'NOT'
