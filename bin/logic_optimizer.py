@@ -5182,6 +5182,44 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 									node['key'] = 'NOT'
 								node['val'] = remaining_children
 								# Continue to append modified node
+				elif parent_key in EXPLICIT_LOGIC_KEYS:
+					# 'NOR = { NOT = { A }  B  C }' is 'A and not B and not C': the negation inside the
+					# NOR cancels. In an ANDed list the terms are hoisted out beside the NOR (the
+					# branches above); a list that ORs its children - or negates them all, as this
+					# branch's parent does - cannot take them: 'A' next to 'NOR = { B C }' there
+					# would be read 'A or not(B or C)'. The AND is written around the NOR instead,
+					# 'AND = { A  NOR = { B C } }' (the shape the count_ -> any_ rewrite leaves when
+					# it turns a 'count = 0' inside a NOR of an OR into 'NOT = { any_.. = { } }').
+					extracted, rest = [], []
+					for item in node['val']:
+						if item['type'] == 'comment':
+							rest.append(item)
+						elif item.get('val') == 'no':
+							flipped = copy.deepcopy(item)
+							flipped['val'] = 'yes'
+							extracted.append(flipped)
+						elif item.get('key') == 'NOT' and isinstance(item.get('val'), list):
+							positive = copy.deepcopy(_get_positive_form(item))
+							if positive:
+								_attach_comments(positive[0], item)
+								extracted.extend(positive)
+							else:
+								rest.append(item)
+						else:
+							rest.append(item)
+					if extracted:
+						rest_nodes = [n for n in rest if n['type'] == 'node']
+						new_val = list(extracted)
+						if rest_nodes:
+							new_val.append({'key': 'NOR' if len(rest_nodes) > 1 else 'NOT',
+								'op': '=', 'val': rest, 'type': 'node'})
+						node['key'] = 'AND'
+						node['op'] = '='
+						node['val'] = new_val
+						changed_any = True
+						key = 'AND'
+						print("Cancelled a NOT inside a NOR into an AND", file=sys.stderr)
+
 				# Check for common factors in AND children (De Morgan's Laws extraction)
 				# NOR = { AND={A B} AND={A C} }  ->  (NOT={A}) OR (NOR={ AND={B} AND={C} })
 				# Logic: !( (A&B) | (A&C) ) = !( A & (B|C) ) = !A | !(B|C)
