@@ -156,6 +156,10 @@ KEYWORDS_TO_LOWER += (   # Flow Control & Commands
 VAL_KEYWORDS_TO_LOWER += ('Yes', 'No', 'YES', 'NO', 'FROM', "From")
 KEYWORDS_TO_LOWER_LIST += ('FROM', 'OWNER', 'EFFECT', 'TRIGGER', 'SWITCH','IF', 'ELSE', 'ELSE_IF', 'LIMIT', 'WHILE' )
 
+# Containers that negate every child they hold. A negation written directly inside one of them is
+# a double negation and cancels there: the 'NOT' inside a 'NOR' in the NOR branch of the walk, the
+# one inside a 'NAND' in '_fold_nand_of_negations'. That is why the count_ -> any_ rewrite may write
+# 'NOT = { any_X = { } }' in either of them without checking what holds it.
 # Scopes that are NOT implicit AND blocks.
 NEGATION_LOGIC_KEYS = {'NOT', 'NOR', 'NAND'}
 EXPLICIT_LOGIC_KEYS = KEYWORDS_TO_UPPER = NEGATION_LOGIC_KEYS.union({'OR'})
@@ -2894,8 +2898,21 @@ def _fold_not_shapes(node, guaranteed=None):
 		'NOR': "Created NOR from NOT-OR", 'NAND': "Created NAND from NOT-AND"}[child.get('key')], file=sys.stderr)
 	return True
 
+def _not_of_block(node):
+	"""A 'NOT = { <block> }' - the second negation a NAND around it cancels.
+
+	'NOT = { any_X = { ... } }' is the shape the count_ -> any_ rewrite leaves behind; the block
+	itself is the positive form, so it can take the NOT's place. A 'NOT' around a leaf is the
+	NAND's own single negation ('NAND = { a  NOT = { is_same_species = root } }' is how the script
+	writes 'not both') and is left alone.
+	"""
+	if str(node.get('key')) != 'NOT' or not isinstance(node.get('val'), list):
+		return False
+	return any(child.get('type') == 'node' and isinstance(child.get('val'), list) for child in node['val'])
+
+
 def _fold_nand_of_negations(node):
-	"""Cancel the double negation of a 'NAND' holding a 'NAND'.
+	"""Cancel the double negation of a 'NAND' holding a negation.
 
 	'NAND = { NAND = { A B }  X }' reads 'not(not(A and B) and X)', i.e. '(A and B) or not X'. Spelled
 	as a NAND the negation sits inside the block that negates it a second time - a double negation the
@@ -2905,11 +2922,17 @@ def _fold_nand_of_negations(node):
 	from = { has_origin = origin_broken_shackles } }'. As the OR each negation cancels once: a child
 	that already is a negation contributes its positive form, every other child its 'NOT = { .. }'.
 
-	It fires on a NAND inside a NAND and on nothing else: 'NAND = { a  b = no }' is how the script
-	writes 'not both' and has no double negation to undo, a 'NOT = { x }' child is the same one
-	negation the NAND already carries, and a scope-wrapped negation keeps the existence check that
-	pushing the NOT out would drop. What the nested NAND cancels is the double negation: its own
-	positive form takes its place, the other children get their 'NOT'.
+	A 'NOT' around a block is the same double negation and cancels into the OR as well: with
+	'NAND = { NOT = { A }  b }' reading 'not(not A and b)' = 'A or not b'. The block takes the NOT's
+	place and the other children keep *one* negation between them - a 'NOT = { b }' for one child, a
+	nested 'NAND = { b c }' for two or more. That is the shape the count_ -> any_ rewrite leaves
+	inside a NAND ('count_X = { count = 0 }' written as 'NOT = { any_X = { } }'), and it is why the
+	rewrite writes that NOT wherever it lands.
+
+	What does not move: 'NAND = { a  b = no }' is how the script writes 'not both', a 'NOT' around a
+	*leaf* is that same single negation ('NAND = { a  NOT = { is_same_species = root } }'), and a
+	scope-wrapped negation keeps the existence check that pushing the NOT out would drop - none of
+	those has a second negation to undo.
 	"""
 	if node.get('type') != 'node' or str(node.get('key')) != 'NAND' or not isinstance(node.get('val'), list):
 		return False
@@ -2918,20 +2941,41 @@ def _fold_nand_of_negations(node):
 		return False
 	nested = [child for child in children
 		if str(child.get('key')) == 'NAND' and isinstance(child.get('val'), list)]
-	if not nested:
+	if not nested and not any(_not_of_block(child) for child in children):
 		return False
-	new_children = []
-	for item in node['val']:
-		if item.get('type') != 'node':
-			new_children.append(item)
-			continue
-		if not _is_negation_node(item):
-			new_children.append({'key': 'NOT', 'op': '=', 'val': [item], 'type': 'node'})
-			continue
-		positive = _get_positive_form(item)
-		if not positive:
-			return False
-		new_children.extend(positive)
+	if nested:
+		new_children = []
+		for item in node['val']:
+			if item.get('type') != 'node':
+				new_children.append(item)
+				continue
+			if not _is_negation_node(item):
+				new_children.append({'key': 'NOT', 'op': '=', 'val': [item], 'type': 'node'})
+				continue
+			positive = _get_positive_form(item)
+			if not positive:
+				return False
+			new_children.extend(positive)
+	else:
+		new_children = []
+		rest = []
+		for item in node['val']:
+			if item.get('type') != 'node':
+				rest.append(item)
+				continue
+			if _not_of_block(item):
+				positive = _get_positive_form(item)
+				if not positive:
+					return False
+				new_children.extend(positive)
+			else:
+				rest.append(item)
+		rest_nodes = [item for item in rest if item.get('type') == 'node']
+		if not rest_nodes:
+			new_children.extend(rest)
+		else:
+			new_children.append({'key': 'NOT' if len(rest_nodes) == 1 else 'NAND',
+				'op': '=', 'val': rest, 'type': 'node'})
 	node['key'] = 'OR'
 	node['val'] = new_children
 	node.pop('_fp', None)
