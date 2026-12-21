@@ -165,6 +165,10 @@ NEGATION_LOGIC_KEYS = {'NOT', 'NOR', 'NAND'}
 EXPLICIT_LOGIC_KEYS = KEYWORDS_TO_UPPER = NEGATION_LOGIC_KEYS.union({'OR'})
 EXPLICIT_LOGIC_KEYS.add('calc_true_if')
 KEYWORDS_TO_UPPER.add('AND')
+# Lists that OR their children (a 'NOT' holds one child and is read the same way): a solo trigger
+# 'if' whose limit is false gives the list its own default - false - so it reads 'limit AND body'
+# there ('_if_conjunction_node'). An ANDed list reads the same conditional as 'limit implies body'.
+OR_CONTEXT_KEYS = ('OR', 'NOR', 'NOT')
 # Scopes that cannot have negations pushed into them
 NON_NEGATABLE_SCOPES = ( 'if', 'else_if', 'else', 'while', 'switch', 'inverted_switch', 'calc_true_if' ) # , 'trigger', 'limit'
 # Scopes where only trigger conditions are evaluated (IF effects are NOT valid here)
@@ -2134,6 +2138,60 @@ def _if_implication_node(if_node, guaranteed_scopes=None):
 	return or_node
 
 
+def _if_conjunction_node(if_node):
+	"""Rewrite a trigger conditional 'if = { limit = L body }' as 'AND = { L body }' - its reading in
+	a list that ORs its children (`OR_CONTEXT_KEYS`).
+
+	A solo 'if' whose limit is false leaves the list that holds it its own default: in an ANDed list
+	that is true ('L implies body', the implication `_if_implication_node` writes as
+	'OR = { NOT = { L } body }'), in a list that ORs its children it is false, so the conditional
+	reads 'L and body' there - the limit's children are ANDed with the body's and nothing is negated:
+	'limit = { NOT = { has_origin = origin_cybernetic_creed } }' stays 'NOT = { has_origin = ... }'
+	(`common/policies/00_policies.txt`, ai_full_rights: an OR of three conditions with such a
+	conditional as its middle arm - read as an implication the OR would turn into 'has the ORIGIN or
+	is not spiritualist', which is the opposite of the two conditions the author wrote).
+
+	Returns None when the conditional cannot be expressed as one AND (comments inside, empty limit or
+	body, a tooltip inside) - the same cases `_if_implication_node` refuses, so an `if` that stays
+	written stays written in both contexts.
+	"""
+	children = if_node.get('val')
+	if not isinstance(children, list):
+		return None
+	if _contains_exception_key(children):
+		return None
+	limit_node = None
+	body_nodes = []
+	for child in children:
+		if child.get('type') != 'node':
+			return None
+		if child.get('key') == 'limit' and isinstance(child.get('val'), list) and limit_node is None:
+			limit_node = child
+		else:
+			body_nodes.append(child)
+	if limit_node is None or not body_nodes:
+		return None
+	limit_nodes = []
+	for child in limit_node.get('val', []):
+		if child.get('type') != 'node':
+			return None
+		limit_nodes.append(child)
+	if not limit_nodes:
+		return None
+	and_children = list(limit_nodes) + list(body_nodes)
+	# The limit block's own comments travel to the first child it becomes.
+	first = and_children[0]
+	for meta in ('_cm_inline', '_cm_open', '_cm_close', '_cm_preceding'):
+		if meta in limit_node:
+			first[meta] = limit_node[meta] + first.get(meta, '')
+	and_node = {'key': 'AND', 'op': '=', 'val': and_children, 'type': 'node'}
+	# Comments that sat on the conditional keep their place on the AND.
+	for meta in ('_cm_inline', '_cm_open', '_cm_close', '_cm_preceding'):
+		if meta in if_node:
+			and_node[meta] = if_node[meta]
+	return and_node
+
+
 def _trigger_if_else_or(if_node, else_node, guaranteed_scopes=None):
 	"""A trigger 'if = { limit = L  B } else = { C }' as 'OR = { AND = { L B } AND = { not L C } }'.
 
@@ -3114,7 +3172,7 @@ def _combine_negations(node_list, parent_key, guaranteed):
 				# In an OR context (OR, NOR, NOT parent), (NOT a) OR (NOT b) becomes NAND { a b }
 				# In an AND context (other parents), (NOT a) AND (NOT b) becomes NOR { a b }
 				new_key = 'NOR'
-				if parent_key in ('OR', 'NOR', 'NOT'):
+				if parent_key in OR_CONTEXT_KEYS:
 					new_key = 'NAND'
 
 				new_combined_node = {'key': new_key, 'op': '=',
@@ -3507,6 +3565,9 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# In a trigger list 'if = { limit = L body }' means 'L implies body', i.e.
 	# 'OR = { NOT = { L } body }', which is the form the script conversion writes for
 	# 'allow', 'potential', 'destroy_trigger' and 'trigger' blocks (TRIGGER_CONTEXT_SCOPES).
+	# A list that ORs its children reads the same conditional differently: a limit that is false
+	# leaves that list its own default, false, so there the conditional is 'AND = { L body }'
+	# ('_if_conjunction_node', OR_CONTEXT_KEYS).
 	# A container we know nothing about (a scripted trigger and the like) is judged by the
 	# conditional itself: when its limit and body can only be trigger script, the
 	# implication is the right reading and the safe navigation operator is not. Conditional
@@ -3524,15 +3585,23 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			if node.get('type') != 'node' or node.get('key') != 'if' or node.get('op') != '=':
 				idx += 1
 				continue
-			# The common case: a trigger 'if' with a body becomes 'OR = { NOT = { L } body }'.
+			# The common case: a trigger 'if' with a body becomes 'OR = { NOT = { L } body }' - the
+			# implication. In a list that ORs its children ('OR_CONTEXT_KEYS') it becomes the
+			# conjunction 'AND = { L body }' instead: the limit goes in as written, nothing is
+			# negated.
 			has_else = _has_following_else(node_list, idx)
 			if ((trigger_container or _if_condition_guesses_trigger(node))
 					and scope_context != 'effect' and not has_else):
-				or_node = _if_implication_node(node, guaranteed)
-				if or_node is not None:
-					node_list[idx] = or_node
+				if parent_key in OR_CONTEXT_KEYS:
+					folded = _if_conjunction_node(node)
+					message = "Rewrote trigger if into AND conjunction"
+				else:
+					folded = _if_implication_node(node, guaranteed)
+					message = "Rewrote trigger if into OR implication"
+				if folded is not None:
+					node_list[idx] = folded
 					changed_any = True
-					print("Rewrote trigger if into OR implication", file=sys.stderr)
+					print(message, file=sys.stderr)
 					idx += 1
 					continue
 			# A trigger 'if' with an 'else' picks a branch - 'L and B, or not L and C'. Worth turning
