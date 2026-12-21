@@ -102,6 +102,14 @@ This project is a VS Code extension (`f1r3pr1nc3.paradox-formatter`) that provid
   comment on the same line, and reading the line back hands the comment to the child - which then
   carried a comment itself, refused to compact, and spread the block out on the next run
   (`biogenesis_events.txt`). The comment stays on the brace it was written after, in one run.
+- An empty block is never stretched over two lines: `any_system_planet_colony = { }`
+  (`08_scripted_triggers_shroud.txt` line 326), the spelling the compact path of `node_to_string`
+  always gave an empty block. It returns that line before the compact heuristic runs, because an
+  empty block has nothing to compact and the heuristic (depth, key, `--no-compact`) must not decide
+  its layout. The space inside the braces matches the compact path. A comment on either brace still
+  takes two lines (`any_system = { # has_system_trade_value >= 180` in `pirate_events.txt`), and a
+  hybrid raw block (`switch`) keeps the text it captured. A root-level empty block with a brace
+  comment prints the comment above the block (`block_to_string` does that for every root block).
 - The NOT/comparison merge that builds a NOR absorbs the whole run of comparisons in front of
   it, in one call (`_merge_negations`, the `(comparison) then (NOT/NOR)` case): 'p1  p2  p3
   NOR { X }' is one conjunction, so every comparison belongs inside as its negation. It used to

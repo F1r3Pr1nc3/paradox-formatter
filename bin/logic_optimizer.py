@@ -6303,6 +6303,14 @@ def node_to_string(node, depth=0, be_compact=False):
 		is_compactable = False
 		val_key = node.get('val_key','')
 
+		# An empty block is never stretched over two lines: 'any_system_planet_colony = { }'.
+		# It has nothing to compact, so the compact heuristic below must not decide this - the
+		# spelling is the one the compact path writes, space and all. A comment on either brace
+		# needs its two lines, and a hybrid raw block keeps the text it captured.
+		if not children and not cm_open and not cm_close and not node.get('_raw'):
+			val_key_str = f"{val_key} " if val_key else ""
+			return f"{indent}{key}{op_str} {val_key_str}{{ }}"
+
 		# --- Compacting Logic (Based on Heuristic and Depth) ---
 		# 1. Determine Compacting Rule based on Key and Depth
 		if node.get('op') == '=' and val_key and val_key in force_compact_keys:
