@@ -3047,6 +3047,20 @@ def _fold_nand_of_negations(node):
 	return True
 
 
+def _can_be_negation(node, guaranteed_scopes=None):
+	"""True when a child can be written as a negation without wrapping it in a 'NOT = { .. }'.
+
+	Either it already is one ('a = no', 'NOT = { .. }', 'NOR'/'NAND' = { .. }) or it is a comparison
+	the negator flips ('count > 0', 'h < 3'). A scope block, a tooltip or a plain string leaf
+	('has_valid_civic = civic_x') cannot: negating it takes a NOT around it.
+	"""
+	if _is_negation_node(node):
+		return True
+	if node.get('key') in ('limit', 'trigger'):
+		return False
+	return bool(_negate_numerical_comparison_recursively(node, dry_run=True, guaranteed_scopes=guaranteed_scopes))
+
+
 def _combine_negations(node_list, parent_key, guaranteed):
 	"""Merge every run of neighbouring negations in this list into one NOR/NAND block.
 
@@ -5950,7 +5964,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 					print("Created NAND from OR-NOT structure", file=sys.stderr)
 
 				# NAND <=> OR = { 'NO'/'NOT' ... }
-				elif all(_is_negation_node(n) or (n.get('key') not in ('limit', 'trigger') and _negate_numerical_comparison_recursively(n, dry_run=True, guaranteed_scopes=guaranteed)) for n in children) and any(n.get('key') in NEGATION_LOGIC_KEYS or n.get('val') == 'no' for n in children):
+				elif all(_can_be_negation(n, guaranteed) for n in children) and any(n.get('key') in NEGATION_LOGIC_KEYS or n.get('val') == 'no' for n in children):
 					new_children = []
 					for item in node['val']:
 						if item['type'] == 'comment':
@@ -5959,13 +5973,33 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 							new_children.extend(_get_positive_form(item, guaranteed))
 					# Every child has to be able to be a negation. One that can only be negated by
 					# wrapping it in a NOT would put a double negation inside the NAND - that OR
-					# stays as it is.
+					# stays as it is, unless it is the one positive child of a wide OR below.
 					if not any(item.get('type') == 'node' and str(item.get('key')) == 'NOT'
 							for item in new_children):
 						node['key'] = 'NAND'
 						node['val'] = new_children
 						changed_any = True
 						print("Created NAND from OR-NO/NOT structure", file=sys.stderr)
+
+				# NAND <=> OR = { 'NO'/'NOT' ..., one child that cannot be negated } - wide OR only.
+				# 'OR = { a = no  b = no  c = no  D }' is 'NAND = { a = yes  b = yes  c = yes
+				# NOT = { D } }': the one double negation there is cheaper than the three negations
+				# it replaces. '_fold_nand_of_negations' keeps exactly this shape (a NAND of more
+				# than three children with a single double negation), so the pair is a fixpoint.
+				elif len(children) > 3 and sum(1 for n in children
+						if not _can_be_negation(n, guaranteed)) == 1:
+					new_children = []
+					for item in node['val']:
+						if item['type'] == 'comment':
+							new_children.append(item)
+						elif _can_be_negation(item, guaranteed):
+							new_children.extend(_get_positive_form(item, guaranteed))
+						else:
+							new_children.append({'key': 'NOT', 'op': '=', 'val': [item], 'type': 'node'})
+					node['key'] = 'NAND'
+					node['val'] = new_children
+					changed_any = True
+					print("Created NAND from a wide OR with one positive child", file=sys.stderr)
 
 				# NAND => MERGE OR = no/NOT, NAND
 				nand_children = [c for c in children if c.get('key') == 'NAND']
