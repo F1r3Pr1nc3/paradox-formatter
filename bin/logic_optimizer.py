@@ -176,7 +176,7 @@ TRIGGER_CONTEXT_SCOPES = {
 	# A tooltip wrapper holds trigger script: in the 4.4 script tree 1835 of them hold trigger
 	# content and none holds an effect verb - 'tooltip' is the one that wraps effects (356
 	# blocks, no trigger-only ones), and that is the one in EFFECT_CONTEXT_SCOPES.
-	'custom_tooltip',
+	'custom_tooltip', 'parameters'
 }
 # 'has_owner = yes' does not name a scope, so it can only be folded into a directly
 # following owner-like scope block. Every entry must be a scope link that exists
@@ -2898,17 +2898,14 @@ def _fold_not_shapes(node, guaranteed=None):
 		'NOR': "Created NOR from NOT-OR", 'NAND': "Created NAND from NOT-AND"}[child.get('key')], file=sys.stderr)
 	return True
 
-def _not_of_block(node):
-	"""A 'NOT = { <block> }' - the second negation a NAND around it cancels.
+def _not_child(node):
+	"""A 'NOT = { ... }' child - the second negation a NAND around it cancels.
 
-	'NOT = { any_X = { ... } }' is the shape the count_ -> any_ rewrite leaves behind; the block
-	itself is the positive form, so it can take the NOT's place. A 'NOT' around a leaf is the
-	NAND's own single negation ('NAND = { a  NOT = { is_same_species = root } }' is how the script
-	writes 'not both') and is left alone.
+	'NOT = { any_X = { ... } }' is the shape the count_ -> any_ rewrite leaves behind, 'NOT = { x }'
+	the one the script writes for a condition it cannot flip; either way the NOT's positive form
+	(the block, or the leaf) takes its place.
 	"""
-	if str(node.get('key')) != 'NOT' or not isinstance(node.get('val'), list):
-		return False
-	return any(child.get('type') == 'node' and isinstance(child.get('val'), list) for child in node['val'])
+	return str(node.get('key')) == 'NOT' and isinstance(node.get('val'), list)
 
 
 def _fold_nand_of_negations(node):
@@ -2922,17 +2919,23 @@ def _fold_nand_of_negations(node):
 	from = { has_origin = origin_broken_shackles } }'. As the OR each negation cancels once: a child
 	that already is a negation contributes its positive form, every other child its 'NOT = { .. }'.
 
-	A 'NOT' around a block is the same double negation and cancels into the OR as well: with
-	'NAND = { NOT = { A }  b }' reading 'not(not A and b)' = 'A or not b'. The block takes the NOT's
-	place and the other children keep *one* negation between them - a 'NOT = { b }' for one child, a
-	nested 'NAND = { b c }' for two or more. That is the shape the count_ -> any_ rewrite leaves
-	inside a NAND ('count_X = { count = 0 }' written as 'NOT = { any_X = { } }'), and it is why the
-	rewrite writes that NOT wherever it lands.
+	A 'NOT' child is the same double negation and cancels into the OR as well: with
+	'NAND = { NOT = { A }  b }' reading 'not(not A and b)' = 'A or not b'. The NOT's positive form
+	takes its place and the other children keep *one* negation between them - a 'NOT = { b }' for one
+	child, a nested 'NAND = { b c }' for two or more. That is the shape the count_ -> any_ rewrite
+	leaves inside a NAND ('count_X = { count = 0 }' written as 'NOT = { any_X = { } }'), and it is why
+	the rewrite writes that NOT wherever it lands.
 
-	What does not move: 'NAND = { a  b = no }' is how the script writes 'not both', a 'NOT' around a
-	*leaf* is that same single negation ('NAND = { a  NOT = { is_same_species = root } }'), and a
-	scope-wrapped negation keeps the existence check that pushing the NOT out would drop - none of
-	those has a second negation to undo.
+	Two shapes stay as they are. A wide NAND - more than three children - with a single double
+	negation is how an OR of that size with one positive child reads ('OR = { NOT A  NOT B  NOT C  D }'
+	is 'NAND = { A  B  C  NOT = { D } }'): there the one NOT is cheaper than three, so it is kept, and
+	the OR -> NAND branch of the walk may write it. And 'NAND = { a  b = no }' is how the script writes
+	'not both', with no double negation to undo; a scope-wrapped negation keeps the existence check
+	that pushing the NOT out would drop.
+
+	The other direction - a NAND being made out of an OR - asks the same question in the OR branch of
+	the walk: only an OR whose every child can be written as a negation becomes a NAND, so a NOT is
+	never wrapped around a child there to be cancelled here again.
 	"""
 	if node.get('type') != 'node' or str(node.get('key')) != 'NAND' or not isinstance(node.get('val'), list):
 		return False
@@ -2941,7 +2944,10 @@ def _fold_nand_of_negations(node):
 		return False
 	nested = [child for child in children
 		if str(child.get('key')) == 'NAND' and isinstance(child.get('val'), list)]
-	if not nested and not any(_not_of_block(child) for child in children):
+	if not nested and not any(_not_child(child) for child in children):
+		return False
+	if len(children) > 3 and sum(1 for child in children
+			if str(child.get('key')) in NEGATION_LOGIC_KEYS and isinstance(child.get('val'), list)) == 1:
 		return False
 	if nested:
 		new_children = []
@@ -2963,7 +2969,7 @@ def _fold_nand_of_negations(node):
 			if item.get('type') != 'node':
 				rest.append(item)
 				continue
-			if _not_of_block(item):
+			if _not_child(item):
 				positive = _get_positive_form(item)
 				if not positive:
 					return False
@@ -5882,10 +5888,15 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 							new_children.append(item)
 						else:
 							new_children.extend(_get_positive_form(item, guaranteed))
-					node['key'] = 'NAND'
-					node['val'] = new_children
-					changed_any = True
-					print("Created NAND from OR-NO/NOT structure", file=sys.stderr)
+					# Every child has to be able to be a negation. One that can only be negated by
+					# wrapping it in a NOT would put a double negation inside the NAND - that OR
+					# stays as it is.
+					if not any(item.get('type') == 'node' and str(item.get('key')) == 'NOT'
+							for item in new_children):
+						node['key'] = 'NAND'
+						node['val'] = new_children
+						changed_any = True
+						print("Created NAND from OR-NO/NOT structure", file=sys.stderr)
 
 				# NAND => MERGE OR = no/NOT, NAND
 				nand_children = [c for c in children if c.get('key') == 'NAND']
@@ -6005,7 +6016,7 @@ compact_nodes = (
 ) # Never LB if possible
 not_compact_nodes = (
 	"cost", "upkeep", "produces", "NOR", "OR", "NAND", "AND", "hidden_effect", "init_effect", "effect", "trigger", "default",
-	"settings", "weight", "pop_amount_change_category", "ai_weight", "custom_tooltip"
+	"settings", "weight", "pop_amount_change_category", "ai_weight", "custom_tooltip", "parameters"
 ) # Always LB
 not_compact_nodes += NON_NEGATABLE_SCOPES
 
@@ -6014,7 +6025,7 @@ normal_nodes = (
 	"limit", 'trigger', "add_resource", "ai_chance", "traits", "civics", "ethos", "modify_species", "change_species_characteristics",
 	"custom_tooltip"
 ) # If > 1 item LB
-space_tags_in_event_root = ("archaeology = yes", "diplomatic = yes") # TODO
+# space_tags_in_event_root = ("archaeology = yes", "diplomatic = yes") # TODO
 extra_space_nodes = ("inline_script", "weight") # TODO: this nodes are surounded by extra LF (except they are the last child or surounded by comments or another extra_space_node of same type.
 
 def should_be_compact(node):
