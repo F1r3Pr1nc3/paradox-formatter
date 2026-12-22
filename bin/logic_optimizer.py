@@ -2192,6 +2192,73 @@ def _if_conjunction_node(if_node):
 	return and_node
 
 
+def _negation_form(node):
+	"""The node as a negation: its positive form when that can be written, else 'NOT = { node }'.
+
+	Returns (node, written) - 'written' is True when no 'NOT = { .. }' wrapper was needed, which is
+	what makes a limit cheap to read ('NOT = { X }' unwraps to X, 'a = no' flips to 'a = yes').
+	"""
+	if _can_be_negation(node):
+		positive = [c for c in _get_positive_form(node) if c.get('type') == 'node']
+		if len(positive) == 1:
+			return positive[0], True
+	return {'key': 'NOT', 'op': '=', 'val': [node], 'type': 'node'}, False
+
+
+def _revert_disjunction_to_if(node_list, parent_key):
+	"""Inside a tooltip a two-child 'OR'/'NAND' is written back as the trigger 'if' it means.
+
+	'OR = { A  B }' is 'if = { limit = { NOT = { A } }  B }' and 'NAND = { A  B }' is
+	'if = { limit = { A }  NOT = { B } }' - in a list that ANDs its children, which is what a
+	'custom_tooltip' holds, a trigger conditional is the implication ('L implies body'), the same
+	reading the fold writes as an OR outside a tooltip. The limit is the child whose negation is
+	the cheapest to write: 'OR = { A  NOT = { B } }' becomes 'if = { limit = { B }  A }' with no
+	NOT at all, while a child that cannot be negated takes the NOT wrapper around it.
+
+	Only a list that ANDs its children qualifies - inside an 'OR'/'NOR'/'NOT' the same conditional
+	reads 'limit AND body' ('_if_conjunction_node'), so the disjunction stays written out - and a
+	comment on the block or inside it keeps it as it is, since the rewrite would move it.
+	Returns True when something moved.
+	"""
+	if parent_key in OR_CONTEXT_KEYS or parent_key == 'calc_true_if':
+		return False
+	changed = False
+	for idx, node in enumerate(node_list):
+		if node.get('type') != 'node' or str(node.get('key')) not in ('OR', 'NAND'):
+			continue
+		if not isinstance(node.get('val'), list):
+			continue
+		children = [c for c in node['val'] if c.get('type') == 'node']
+		if len(children) != 2 or any(c.get('type') == 'comment' for c in node['val']):
+			continue
+		if any(node.get(meta) for meta in ('_cm_open', '_cm_inline', '_cm_close')):
+			continue
+		# The two disjuncts: the children themselves for an OR, their negations for a NAND.
+		if str(node.get('key')) == 'NAND':
+			disjuncts = [_negation_form(child)[0] for child in children]
+		else:
+			disjuncts = list(children)
+		# The limit is the negation of one of them - take the cheapest one to write, the other
+		# stays the body.
+		candidates = []
+		for pick in (0, 1):
+			limit_node, written = _negation_form(disjuncts[pick])
+			candidates.append((0 if written else 1, pick, limit_node, disjuncts[1 - pick]))
+		candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
+		_cost, _pick, limit_node, body_node = candidates[0]
+		if_node = {'key': 'if', 'op': '=', 'val': [
+			{'key': 'limit', 'op': '=', 'val': [limit_node], 'type': 'node'},
+			body_node,
+		], 'type': 'node'}
+		for meta in ('_cm_inline', '_cm_open', '_cm_close', '_cm_preceding'):
+			if meta in node:
+				if_node[meta] = node[meta]
+		node_list[idx] = if_node
+		changed = True
+		print("Rewrote a tooltip %s into the if it means" % str(node.get('key')), file=sys.stderr)
+	return changed
+
+
 def _trigger_if_else_or(if_node, else_node, guaranteed_scopes=None):
 	"""A trigger 'if = { limit = L  B } else = { C }' as 'OR = { AND = { L B } AND = { not L C } }'.
 
@@ -3481,11 +3548,15 @@ def _repair_dead_nor_scopes(node_list):
 		idx += 1
 	return changed
 
-def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, guaranteed_scopes=None, if_implication_context=None, break_is_local=True):
+def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, guaranteed_scopes=None, if_implication_context=None, break_is_local=True, exception_scope_context=None):
 	changed_any = False
 	# Inside an 'allow'-like trigger block a conditional is rewritten as an OR implication.
 	parent_key = str(parent_key or '')
 	in_if_implication = bool(if_implication_context) or parent_key in TRIGGER_CONTEXT_SCOPES
+	# Inside a tooltip wrapper ('IF_IMPLICATION_EXCEPTION_KEYS': 'custom_tooltip', 'text') the
+	# conditional keeps its form - folding it would move the display into an OR branch - and a
+	# two-branch disjunction there is written back as the 'if' it means ('_revert_disjunction_to_if').
+	in_exception_scope = bool(exception_scope_context) or parent_key.lower() in IF_IMPLICATION_EXCEPTION_KEYS
 	# Scopes an enclosing conjunctive list already asserts exist ('exists = X',
 	# 'X? = { ... }'). A negation may only be pushed into a scope block when the scope
 	# is known to be there, otherwise the block has to keep its own existence check.
@@ -3592,7 +3663,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# we know nothing about the container at all (a plain custom block).
 	# 'scope_context == effect' is here for the empty-bodied if/else fold alone - the trigger
 	# rewrites below guard themselves against it, since an OR of effects is not effect script.
-	if CONDITIONAL_CONVERSIONS and (trigger_container or scope_context in (None, 'trigger', 'effect')):
+	if CONDITIONAL_CONVERSIONS and not in_exception_scope and (trigger_container or scope_context in (None, 'trigger', 'effect')):
 		idx = 0
 		while idx < len(node_list):
 			node = node_list[idx]
@@ -3840,6 +3911,15 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 		changed_any = True
 		print("Folded complementary OR branches into if/else", file=sys.stderr)
 		i += len(replacement)
+
+	# --- A TWO-BRANCH DISJUNCTION INSIDE A TOOLTIP IS WRITTEN AS A CONDITIONAL ------------------
+	# 'custom_tooltip' (IF_IMPLICATION_EXCEPTION_KEYS) keeps its conditionals: the fold above is
+	# off there, and the disjunction is spelled the way vanilla writes it inside a tooltip - as an
+	# 'if' ('_revert_disjunction_to_if'). It runs after the folds above so a complementary OR pair
+	# still becomes the if/else it is, not the cruder implication.
+	if CONDITIONAL_CONVERSIONS and in_exception_scope and scope_context in (None, 'trigger'):
+		if _revert_disjunction_to_if(node_list, parent_key):
+			changed_any = True
 
 	# --- 'EXACTLY ONE' WRITTEN AS A TRIGGER IF/ELSE ---------------------------------------------
 	# The same expression the OR arms above fold into, spelled as a conditional pair - the shape
@@ -4868,7 +4948,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 					str(key) not in BREAK_CAPTURE_KEYS
 					and (str(key) in EFFECT_ROOTS
 						or (break_is_local and _is_last_script(node_list, node))))
-				optimized_children, child_changed = optimize_node_list(node['val'], parent_key=key, level=level+1, scope_context=child_context, guaranteed_scopes=guaranteed, if_implication_context=in_if_implication, break_is_local=child_break_local)
+				optimized_children, child_changed = optimize_node_list(node['val'], parent_key=key, level=level+1, scope_context=child_context, guaranteed_scopes=guaranteed, if_implication_context=in_if_implication, break_is_local=child_break_local, exception_scope_context=in_exception_scope)
 			if child_changed:
 				node['val'] = optimized_children; changed_any = True
 
@@ -6115,7 +6195,7 @@ force_compact_keys = {"hsv", "rgb", "rgb255"} # for 'key_val' , "color"
 compact_nodes = (
 	"_event", "switch", "tags", "NOT", "_technology", "_offset", "_flag", "flags", "_opinion_modifier", "_variable", "give_tech_no_error_effect", "colors",
 	"_opinion_modifier", "add_ship_type_from_debris", "position", "color",
-	"leader_class", # pop_faction_types
+	"leader_class", "modifier" # pop_faction_types
 ) # Never LB if possible
 not_compact_nodes = (
 	"cost", "upkeep", "produces", "NOR", "OR", "NAND", "AND", "hidden_effect", "init_effect", "effect", "trigger", "default",
