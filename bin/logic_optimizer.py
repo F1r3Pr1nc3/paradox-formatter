@@ -1728,16 +1728,15 @@ def _or_negation_scope_fold(node):
 	# fold introduces (the 'NOT = { X = { C } }' long form). A positive child has to be negated
 	# instead. A 'NOT' wrapper is never worth it - the negation normalisation would push it into
 	# the content and change the shape again - so only a flip is taken ('num_ships = 0' ->
-	# 'num_ships > 0'). With safe navigation on, a flip to '= no' is refused as well: the '?'
-	# block would read 'NOT = { X? = { C = no } }', a double negation inside the block, where the
-	# OR it came from reads better ('if = { limit = { exists = X } X = { C = yes } }' keeps its OR).
-	# The guarded NAND has no such problem - 'NAND = { exists = X  X = { C = no } }' is its normal
-	# spelling - so the flip is taken there.
+	# 'num_ships > 0'). A flip to a negation ('C = yes' -> 'C = no') makes the '?' block read
+	# 'NOT = { X? = { C = no } }', a double negation inside the block: the caller in fold mode
+	# takes that only while it stays on one line and the OR wrote its guard first
+	# ('an4_events.txt'), and the guarded NAND has no such problem - 'NAND = { exists = X
+	# X = { C = no } }' is its normal spelling - so the flip is taken there.
 	negated = None
 	if not _is_negation_node(block_children[0]):
 		negated = _negated_node(block_children[0])
-		if (str(negated.get('key', '')) == 'NOT'
-				or (_ACTIVE_SAFE_NAV == 'fold' and _is_negation_node(negated))):
+		if str(negated.get('key', '')) == 'NOT':
 			return None
 	return {
 		'scope': guard_name,
@@ -4459,6 +4458,23 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			moved_comments = [c for c in node.get('val', []) if c.get('type') == 'comment']
 			moved_comments += [c for c in folded['guard'].get('val', []) if c.get('type') == 'comment']
 			block_comments = [c for c in block.get('val', []) if c.get('type') == 'comment']
+			if (_ACTIVE_SAFE_NAV == 'fold' and folded.get('negated')
+					and _is_negation_node(folded['negated'])):
+				# The content is a negation ('C = yes' -> 'C = no'), so the folded block reads
+				# 'NOT = { X? = { C = no } }' - a double negation inside the block. Taken while it
+				# stays on one line, and only when the OR wrote its guard first
+				# ('NOT = { exists = X }  X = { .. }'): there the pair reads shorter than the OR
+				# ('an4_events.txt'), while a block the compactor would spread over several lines
+				# keeps its OR - what the specs around 'if = { limit = { exists = federation } .. }'
+				# pin. A comment anywhere in the pair takes the one line away as well.
+				first_node = next((c for c in node.get('val', []) if c.get('type') == 'node'), None)
+				candidate = {'key': 'NOT', 'op': '=', 'type': 'node',
+					'val': [{'key': scope_name + '?', 'op': '=', 'type': 'node',
+						'val': [folded['negated']]}]}
+				if (first_node is not folded['guard'] or moved_comments or block_comments
+						or any(block.get(meta) for meta in ('_cm_open', '_cm_inline', '_cm_close'))
+						or not should_be_compact(candidate)):
+					continue
 			# The block content becomes the positive form of its negation: a NOT simply
 			# loses its wrapper ('not(X exists and C..)'), 'NOR {C..}' becomes 'OR {C..}',
 			# 'leaf = no' becomes 'leaf = yes' - all the same expression. A block that held the
@@ -6218,7 +6234,7 @@ force_compact_keys = {"hsv", "rgb", "rgb255"} # for 'key_val' , "color"
 compact_nodes = (
 	"_event", "switch", "tags", "NOT", "_technology", "_offset", "_flag", "flags", "_opinion_modifier", "_variable", "give_tech_no_error_effect", "colors",
 	"_opinion_modifier", "add_ship_type_from_debris", "position", "color",
-	"leader_class", "modifier" # FIXME: gets moved out of parent node?!?
+	"leader_class",
 ) # Never LB if possible
 not_compact_nodes = (
 	"cost", "upkeep", "produces", "NOR", "OR", "NAND", "AND", "hidden_effect", "init_effect", "effect", "trigger", "default",
