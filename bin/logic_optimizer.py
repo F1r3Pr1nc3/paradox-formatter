@@ -3608,16 +3608,28 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 			if node['type'] == 'node' and isinstance(node.get('val'), list):
 				key = node.get('key')
 				can_merge = False
+				adjacent_only = False
 				if parent_key not in ('OR', 'NOR'):
 					if key == 'AND':
 						can_merge = True
+					elif key == 'hidden_effect':
+						# 'hidden_effect' holds an effect sequence, so the order is the meaning: only a
+						# run that follows directly ('hidden_effect = { A }' right after
+						# 'hidden_effect = { B }') is joined - merging across another statement would
+						# move effects before or after it.
+						can_merge = True
+						adjacent_only = True
 					elif CAN_MERGE_SCOPES and level >= 2 and key != 'planet' and SCOPES_RE.match(key):
 						can_merge = True
 				elif key == 'OR':
 					can_merge = True
 
-				if can_merge and key in keys_to_merge_indices:
-					target_node_index = keys_to_merge_indices[key]
+				target_node_index = keys_to_merge_indices.get(key)
+				if can_merge and adjacent_only and target_node_index != len(merged_list) - 1:
+					# The block of the same key is not the one right in front of this one (a
+					# statement or a comment sits between them) - this one starts a new run.
+					target_node_index = None
+				if can_merge and target_node_index is not None:
 					# Move preceding comments inside the merged block
 					preceding = node.get('_cm_preceding', [])
 					if preceding:
