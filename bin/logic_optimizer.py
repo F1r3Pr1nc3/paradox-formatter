@@ -26,6 +26,10 @@ USE_ANY_TRIGGERS = False # Dev option to switch from count_ to any_ triggers (ex
 # 'NOR = { exists = X  X = { C } }' -> 'NOT = { # Vfix ...'.
 WITH_VFIX = False
 CAN_MERGE_SCOPES = False # Dev option to allow merging of scopes like owner, system, etc. (with some safeguards) TODO: restrict more
+# Dev option: inside a 'custom_tooltip' a two-child 'OR'/'NAND' is written back as the trigger 'if'
+# it means ('_revert_disjunction_to_if'). Off by default: a tooltip only keeps its conditionals
+# ('IF_IMPLICATION_EXCEPTION_KEYS'), and the disjunction stays as written.
+CONVERT_TOOLTIP_DISJUNCTION_TO_IF = False
 NO_COMPACT = False
 USE_SAFE_NAVIGATION = False # v4.4: legacy flag, True = fold, False = revert
 # Explicit safe navigation mode chosen by the driver:
@@ -2216,8 +2220,9 @@ def _revert_disjunction_to_if(node_list, parent_key):
 	the cheapest to write: 'OR = { A  NOT = { B } }' becomes 'if = { limit = { B }  A }' with no
 	NOT at all, while a child that cannot be negated takes the NOT wrapper around it.
 
-	The caller only runs it for that one list ('in_custom_tooltip'): a trigger nested deeper inside
-	the tooltip is ordinary trigger script. Only a list that ANDs its children qualifies as well -
+	The caller only runs it when the dev option 'CONVERT_TOOLTIP_DISJUNCTION_TO_IF' is on (off by
+	default) and only for that one list ('in_tooltip_wrapper'): a trigger nested deeper inside the
+	tooltip is ordinary trigger script. Only a list that ANDs its children qualifies as well -
 	inside an 'OR'/'NOR'/'NOT' the same conditional reads 'limit AND body' ('_if_conjunction_node')
 	- and a comment on the block or inside it keeps it as it is, since the rewrite would move it.
 	Returns True when something moved.
@@ -3555,12 +3560,13 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# Inside an 'allow'-like trigger block a conditional is rewritten as an OR implication.
 	parent_key = str(parent_key or '')
 	in_if_implication = bool(if_implication_context) or parent_key in TRIGGER_CONTEXT_SCOPES
-	# A *direct* child of a 'custom_tooltip' keeps its conditional: folding it would move the display
-	# into an OR branch, and a two-child disjunction right there is written back as the 'if' it
-	# means ('_revert_disjunction_to_if'). Only that one list - a trigger nested deeper inside the
-	# tooltip (a scope block, a hidden_trigger, a quantifier) is ordinary trigger script and is
-	# folded as usual, and a 'text' wrapper holds no script of its own.
-	in_custom_tooltip = parent_key.lower() == 'custom_tooltip'
+	# A *direct* child of a tooltip wrapper ('IF_IMPLICATION_EXCEPTION_KEYS': 'custom_tooltip',
+	# 'text') keeps its conditional: folding it would move the display into an OR branch. Only that
+	# one list - a trigger nested deeper inside the tooltip (a scope block, a hidden_trigger, a
+	# quantifier) is ordinary trigger script and is folded as usual. A two-child disjunction there
+	# is written back as the 'if' it means only when the dev option asks for it
+	# ('_revert_disjunction_to_if', CONVERT_TOOLTIP_DISJUNCTION_TO_IF).
+	in_tooltip_wrapper = parent_key.lower() in IF_IMPLICATION_EXCEPTION_KEYS
 	# Scopes an enclosing conjunctive list already asserts exist ('exists = X',
 	# 'X? = { ... }'). A negation may only be pushed into a scope block when the scope
 	# is known to be there, otherwise the block has to keep its own existence check.
@@ -3679,7 +3685,7 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 	# we know nothing about the container at all (a plain custom block).
 	# 'scope_context == effect' is here for the empty-bodied if/else fold alone - the trigger
 	# rewrites below guard themselves against it, since an OR of effects is not effect script.
-	if CONDITIONAL_CONVERSIONS and not in_custom_tooltip and (trigger_container or scope_context in (None, 'trigger', 'effect')):
+	if CONDITIONAL_CONVERSIONS and not in_tooltip_wrapper and (trigger_container or scope_context in (None, 'trigger', 'effect')):
 		idx = 0
 		while idx < len(node_list):
 			node = node_list[idx]
@@ -3929,12 +3935,12 @@ def optimize_node_list(node_list, parent_key=None, level=0, scope_context=None, 
 		i += len(replacement)
 
 	# --- A TWO-BRANCH DISJUNCTION DIRECTLY IN A TOOLTIP IS WRITTEN AS A CONDITIONAL -------------
-	# A direct child of 'custom_tooltip' keeps its conditional: the fold above is off there, and the
-	# disjunction is spelled the way vanilla writes it inside a tooltip - as an 'if'
-	# ('_revert_disjunction_to_if'). It runs after the folds above so a complementary OR pair still
-	# becomes the if/else it is, not the cruder implication. A trigger nested deeper in the tooltip
-	# is ordinary trigger script and is not touched here.
-	if CONDITIONAL_CONVERSIONS and in_custom_tooltip and scope_context in (None, 'trigger'):
+	# Dev option ('CONVERT_TOOLTIP_DISJUNCTION_TO_IF', off by default): a direct child of a tooltip
+	# wrapper is spelled the way vanilla writes it there - as an 'if' ('_revert_disjunction_to_if').
+	# It runs after the folds above so a complementary OR pair still becomes the if/else it is, not
+	# the cruder implication. A trigger nested deeper in the tooltip is ordinary trigger script and
+	# is not touched here.
+	if CONVERT_TOOLTIP_DISJUNCTION_TO_IF and CONDITIONAL_CONVERSIONS and in_tooltip_wrapper and scope_context in (None, 'trigger'):
 		if _revert_disjunction_to_if(node_list, parent_key):
 			changed_any = True
 
